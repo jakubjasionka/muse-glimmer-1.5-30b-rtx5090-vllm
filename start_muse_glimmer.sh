@@ -44,6 +44,7 @@ MUSE_KV_RAM_SLAB_MB="${MUSE_KV_RAM_SLAB_MB:-256}"
 MUSE_KV_RAM_HYSTERESIS_GB="${MUSE_KV_RAM_HYSTERESIS_GB:-1.5}"
 MUSE_KV_RAM_POLL_SEC="${MUSE_KV_RAM_POLL_SEC:-0.25}"
 MUSE_KV_RAM_PREPIN_AHEAD="${MUSE_KV_RAM_PREPIN_AHEAD:-1}"
+MUSE_KV_RAM_THP="${MUSE_KV_RAM_THP:-1}"
 MUSE_KV_RAM_STATUS_FILE="${MUSE_KV_RAM_STATUS_FILE:-/tmp/vllm_muse_dynamic_ram_status.json}"
 LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-256}"
 LONG_PREFILL_ADAPTIVE="${LONG_PREFILL_ADAPTIVE:-0}"
@@ -66,19 +67,27 @@ mkdir -p \
     "$CACHE_BASE/humming" \
     /tmp/vllm_muse_tmp
 
-# Stop any previous instance started by this script
+# Stop any previous instance started by this script (or listening on the same port)
+STOP_PIDS=""
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-        echo "Stopping previous Muse-Glimmer vLLM (PID $OLD_PID)..."
-        kill -TERM "$OLD_PID" 2>/dev/null || true
-        for _ in {1..40}; do
-            kill -0 "$OLD_PID" 2>/dev/null || break
-            sleep 0.5
-        done
-        kill -KILL "$OLD_PID" 2>/dev/null || true
-    fi
+    [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && STOP_PIDS="$OLD_PID"
     rm -f "$PID_FILE"
+fi
+PORT_PIDS=$(pgrep -f "vllm\.entrypoints\.openai\.api_server.*--port ${PORT}(\$|[[:space:]])" 2>/dev/null || true)
+for p in $PORT_PIDS; do
+    case " $STOP_PIDS " in *" $p "*) ;; *) STOP_PIDS="$STOP_PIDS $p" ;; esac
+done
+if [ -n "${STOP_PIDS// /}" ]; then
+    echo "Stopping previous Muse-Glimmer vLLM (PIDs:${STOP_PIDS})..."
+    for p in $STOP_PIDS; do kill -TERM "$p" 2>/dev/null || true; done
+    for _ in {1..40}; do
+        ALIVE=0
+        for p in $STOP_PIDS; do kill -0 "$p" 2>/dev/null && ALIVE=1; done
+        [ "$ALIVE" -eq 0 ] && break
+        sleep 0.5
+    done
+    for p in $STOP_PIDS; do kill -KILL "$p" 2>/dev/null || true; done
 fi
 
 # CUDA / JIT environment (keep root NVMe clean; caches on /mnt/e & /tmp)
@@ -117,6 +126,7 @@ export MUSE_KV_RAM_SLAB_MB
 export MUSE_KV_RAM_HYSTERESIS_GB
 export MUSE_KV_RAM_POLL_SEC
 export MUSE_KV_RAM_PREPIN_AHEAD
+export MUSE_KV_RAM_THP
 export MUSE_KV_RAM_STATUS_FILE
 
 NVIDIA_LIBS=$(find "$VENV/lib/python3.12/site-packages/nvidia" -maxdepth 2 -type d -name lib 2>/dev/null | paste -sd: -)

@@ -561,7 +561,7 @@
          usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
 --- /dev/null
 +++ b/vllm/v1/kv_offload/cpu/dynamic_ram.py
-@@ -0,0 +1,886 @@
+@@ -0,0 +1,918 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Dynamic elastic RAM-only slab pool and OS memory-pressure governor for
@@ -587,6 +587,7 @@
 +import ctypes
 +import errno
 +import json
++import math
 +import os
 +import threading
 +import time
@@ -615,7 +616,9 @@
 +
 +# Linux madvise constants
 +_MADV_DONTNEED = 4
++_MADV_HUGEPAGE = 14
 +_MADV_POPULATE_WRITE = 23
++_HUGEPAGE_BYTES = 2 << 20  # 2 MiB x86_64 Transparent Huge Page
 +
 +# Per-slab lifecycle states (protected by manager.lock)
 +SLAB_UNPINNED = 0
@@ -761,9 +764,37 @@
 +
 +        self.num_chunks = region.num_chunks
 +        self.row_stride = region._row_stride
-+        self.chunks_per_slab = max(
-+            1, self.config.slab_target_bytes // self.row_stride
++        raw_cps = max(1, self.config.slab_target_bytes // self.row_stride)
++        self.use_thp = os.environ.get("MUSE_KV_RAM_THP", "1").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++            "on",
 +        )
++        if self.use_thp:
++            # Align slab byte length to 2 MiB THP boundaries when feasible so
++            # MADV_HUGEPAGE + MADV_DONTNEED avoid splitting huge pages and
++            # eliminate Intel VT-d / AMD-Vi IOMMU 4 KiB IOTLB thrashing.
++            align_chunks = _HUGEPAGE_BYTES // math.gcd(
++                self.row_stride, _HUGEPAGE_BYTES
++            )
++            if align_chunks <= max(raw_cps * 2, 16):
++                self.chunks_per_slab = max(
++                    align_chunks,
++                    ((raw_cps + align_chunks // 2) // align_chunks) * align_chunks,
++                )
++            else:
++                self.chunks_per_slab = raw_cps
++            # Mark the single anonymous VMA with MADV_HUGEPAGE once (0 B RSS
++            # allocated until slabs are faulted; avoids splitting VMAs).
++            if region._base is not None:
++                _MADVISE(
++                    region._base.data_ptr(),
++                    region.total_size_bytes,
++                    _MADV_HUGEPAGE,
++                )
++        else:
++            self.chunks_per_slab = raw_cps
 +        self.num_slabs = cdiv(self.num_chunks, self.chunks_per_slab)
 +
 +        # Exact chunk range and byte range per slab (every slab is row- and
@@ -829,7 +860,7 @@
 +        register_dynamic_controller(engine_id, self)
 +        logger.info(
 +            "[DynamicRAM-KV] Initialized elastic RAM-only KV pool: "
-+            "ceiling=%.2f GiB (%d slabs x %.1f MiB, %d chunks/slab, %d total chunks), "
++            "ceiling=%.2f GiB (%d slabs x %.1f MiB, %d chunks/slab, %d total chunks, thp=%s), "
 +            "reserve=%.1f GiB, min=%.1f GiB, hysteresis=%.1f GiB, poll=%.2fs, "
 +            "prepin_ahead=%d (initial physical RSS: 0.00 GiB)",
 +            region.total_size_bytes / (1 << 30),
@@ -837,6 +868,7 @@
 +            self.slab_bytes / (1 << 20),
 +            self.chunks_per_slab,
 +            self.num_chunks,
++            "2MiB" if self.use_thp else "4KiB",
 +            self.config.reserve_bytes / (1 << 30),
 +            self.config.min_bytes / (1 << 30),
 +            self.config.hysteresis_bytes / (1 << 30),
