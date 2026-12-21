@@ -49,6 +49,8 @@ MUSE_KV_RAM_STATUS_FILE="${MUSE_KV_RAM_STATUS_FILE:-/tmp/vllm_muse_dynamic_ram_s
 LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-256}"
 LONG_PREFILL_ADAPTIVE="${LONG_PREFILL_ADAPTIVE:-0}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-}"
+TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-muse}"
+REASONING_PARSER="${REASONING_PARSER:-muse}"
 FOREGROUND="${FOREGROUND:-0}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
@@ -152,8 +154,8 @@ CMD=(
     --cudagraph-capture-sizes "${CG_SIZES_ARR[@]}"
     --generation-config auto
     --enable-auto-tool-choice
-    --tool-call-parser muse_glimmer
-    --reasoning-parser muse_glimmer
+    --tool-call-parser "$TOOL_CALL_PARSER"
+    --reasoning-parser "$REASONING_PARSER"
     --enable-prompt-tokens-details
     --host 0.0.0.0
     --port "$PORT"
