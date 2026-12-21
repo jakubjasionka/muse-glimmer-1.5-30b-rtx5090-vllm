@@ -1,0 +1,88 @@
+{
+  "uniform": {
+    "1": {
+      "c": 1,
+      "wall_s": 1.032,
+      "agg_decode_tps": 183.1,
+      "mean_stream_tps": 197.8,
+      "ttft_p50_ms": 81.7,
+      "ttft_p99_ms": 81.7,
+      "itl_p99_ms": 17.3,
+      "max_stream_gap_ms": 17.3,
+      "spec": {
+        "drafts": 57.0,
+        "draft_tokens": 855.0,
+        "accepted_tokens": 135.0,
+        "mean_accept_len": 3.368,
+        "accept_rate_pct": 15.79
+      }
+    },
+    "2": {
+      "c": 2,
+      "wall_s": 0.899,
+      "agg_decode_tps": 310.5,
+      "mean_stream_tps": 291.9,
+      "ttft_p50_ms": 262.9,
+      "ttft_p99_ms": 392.1,
+      "itl_p99_ms": 186.6,
+      "max_stream_gap_ms": 186.6,
+      "spec": {
+        "drafts": 51.0,
+        "draft_tokens": 765.0,
+        "accepted_tokens": 230.0,
+        "mean_accept_len": 5.51,
+        "accept_rate_pct": 30.07
+      }
+    },
+    "4": {
+      "c": 4,
+      "wall_s": 1.165,
+      "agg_decode_tps": 596.3,
+      "mean_stream_tps": 247.7,
+      "ttft_p50_ms": 327.1,
+      "ttft_p99_ms": 327.4,
+      "itl_p99_ms": 84.3,
+      "max_stream_gap_ms": 84.3,
+      "spec": {
+        "drafts": 156.0,
+        "draft_tokens": 2340.0,
+        "accepted_tokens": 547.0,
+        "mean_accept_len": 4.506,
+        "accept_rate_pct": 23.38
+      }
+    },
+    "8": {
+      "c": 8,
+      "wall_s": 1.662,
+      "agg_decode_tps": 745.6,
+      "mean_stream_tps": 236.8,
+      "ttft_p50_ms": 491.1,
+      "ttft_p99_ms": 491.2,
+      "itl_p99_ms": 118.7,
+      "max_stream_gap_ms": 118.7,
+      "spec": {
+        "drafts": 271.0,
+        "draft_tokens": 4065.0,
+        "accepted_tokens": 977.0,
+        "mean_accept_len": 4.605,
+        "accept_rate_pct": 24.03
+      }
+    }
+  },
+  "mixed_priority": {
+    "bg_prompt_tokens": [
+      29985,
+      29987
+    ],
+    "bg_ttft_ms": [
+      6381.66,
+      5855.88
+    ],
+    "probe_n": 6,
+    "probe_ttft_p50_ms": 504.2,
+    "probe_ttft_p99_ms": 519.6,
+    "probe_mean_stream_tps": 75.9,
+    "probe_itl_p99_ms": 90.9,
+    "probe_max_gap_ms": 90.9
+  }
+}

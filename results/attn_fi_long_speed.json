@@ -1,0 +1,100 @@
+{
+  "decode_c1": {
+    "en_prose": {
+      "prompt_tokens": 187,
+      "completion_tokens": 256,
+      "ttft_ms": 51.15,
+      "decode_tps": 175.61,
+      "itl_p50_ms": 16.67,
+      "itl_p99_ms": 16.97,
+      "spec": {
+        "drafts": 88.0,
+        "draft_tokens": 1320.0,
+        "accepted_tokens": 169.0,
+        "mean_accept_len": 2.92,
+        "accept_rate_pct": 12.8
+      }
+    },
+    "pl_prose": {
+      "prompt_tokens": 198,
+      "completion_tokens": 256,
+      "ttft_ms": 45.28,
+      "decode_tps": 142.62,
+      "itl_p50_ms": 16.68,
+      "itl_p99_ms": 17.3,
+      "spec": {
+        "drafts": 108.0,
+        "draft_tokens": 1620.0,
+        "accepted_tokens": 147.0,
+        "mean_accept_len": 2.361,
+        "accept_rate_pct": 9.07
+      }
+    },
+    "python_code": {
+      "prompt_tokens": 183,
+      "completion_tokens": 256,
+      "ttft_ms": 43.47,
+      "decode_tps": 198.25,
+      "itl_p50_ms": 16.7,
+      "itl_p99_ms": 17.1,
+      "spec": {
+        "drafts": 78.0,
+        "draft_tokens": 1170.0,
+        "accepted_tokens": 177.0,
+        "mean_accept_len": 3.269,
+        "accept_rate_pct": 15.13
+      }
+    },
+    "struct_json": {
+      "prompt_tokens": 195,
+      "completion_tokens": 256,
+      "ttft_ms": 45.26,
+      "decode_tps": 299.15,
+      "itl_p50_ms": 16.71,
+      "itl_p99_ms": 17.01,
+      "spec": {
+        "drafts": 52.0,
+        "draft_tokens": 780.0,
+        "accepted_tokens": 210.0,
+        "mean_accept_len": 5.038,
+        "accept_rate_pct": 26.92
+      }
+    },
+    "math_reason": {
+      "prompt_tokens": 192,
+      "completion_tokens": 256,
+      "ttft_ms": 46.5,
+      "decode_tps": 346.69,
+      "itl_p50_ms": 16.69,
+      "itl_p99_ms": 16.98,
+      "spec": {
+        "drafts": 45.0,
+        "draft_tokens": 675.0,
+        "accepted_tokens": 210.0,
+        "mean_accept_len": 5.667,
+        "accept_rate_pct": 31.11
+      }
+    }
+  },
+  "prefill": [
+    {
+      "target_len": 262144,
+      "actual_prompt_tokens": 325717,
+      "cached_tokens": 0,
+      "ttft_ms": 73208.39,
+      "prefill_tps": 4449.2,
+      "decode_tps": 295.94,
+      "needle_hit": true
+    },
+    {
+      "target_len": 410000,
+      "actual_prompt_tokens": 509353,
+      "cached_tokens": 0,
+      "ttft_ms": 163963.05,
+      "prefill_tps": 3106.5,
+      "decode_tps": 259.47,
+      "needle_hit": true
+    }
+  ],
+  "decode_c1_avg_tps": 232.46
+}
