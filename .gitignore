@@ -1,0 +1,15 @@
+# Virtualenv, compiled binaries, logs, caches, profiles, huge token-level PPL dumps
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.o
+*.log
+*.pid
+profiles/
+results/*_ppl.json
+results/*_server.log
+results/sched_sweep/*_server.log
+*.safetensors
+.DS_Store
