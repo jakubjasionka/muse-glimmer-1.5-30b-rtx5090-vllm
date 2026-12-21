@@ -1,0 +1,128 @@
+--- /home/jakub/muse_glimmer_studio/.venv/lib/python3.12/site-packages/vllm/model_executor/models/muse_glimmer.py.orig	2026-12-21 16:15:01.774961630 +0100
++++ /home/jakub/muse_glimmer_studio/.venv/lib/python3.12/site-packages/vllm/model_executor/models/muse_glimmer.py	2026-12-21 17:16:15.885864314 +0100
+@@ -1608,6 +1608,33 @@
+         self.post_feedforward_layernorm = GemmaRMSNorm(
+             config.hidden_size, eps=config.post_norm_eps
+         )
++        self.layer_idx = extract_layer_index(prefix)
++        import os as _os
++        self._has_abliteration = bool(_os.environ.get("MUSE_ABLITERATION_EDIT", "").strip())
++        self._use_fused_ablit = _os.environ.get("MUSE_USE_FUSED_ABLIT", "1").strip().lower() not in ("0", "false", "no")
++        if self._has_abliteration:
++            if self._use_fused_ablit:
++                import muse_sm120_ops as _muse_sm120_ops  # noqa: F401
++            self.register_buffer(
++                "_ablit_attn_v",
++                torch.zeros(config.hidden_size, dtype=torch.float32),
++                persistent=False,
++            )
++            self.register_buffer(
++                "_ablit_attn_sv",
++                torch.zeros(config.hidden_size, dtype=torch.float32),
++                persistent=False,
++            )
++            self.register_buffer(
++                "_ablit_mlp_v",
++                torch.zeros(config.hidden_size, dtype=torch.float32),
++                persistent=False,
++            )
++            self.register_buffer(
++                "_ablit_mlp_sv",
++                torch.zeros(config.hidden_size, dtype=torch.float32),
++                persistent=False,
++            )
+ 
+     def forward(
+         self,
+@@ -1619,14 +1646,44 @@
+         residual = hidden_states
+         hidden_states = self.input_layernorm(hidden_states)
+         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+-        hidden_states = self.post_attention_layernorm(hidden_states)
+-        hidden_states = residual + hidden_states
++        if self._has_abliteration and self._use_fused_ablit:
++            hidden_states = torch.ops.muse_ops.fused_ablit_gemma_rmsnorm_add(
++                hidden_states,
++                residual,
++                self._ablit_attn_v,
++                self._ablit_attn_sv,
++                self.post_attention_layernorm.weight,
++                self.post_attention_layernorm.variance_epsilon,
++            )
++        else:
++            if self._has_abliteration:
++                _proj = torch.matmul(hidden_states.float(), self._ablit_attn_v.unsqueeze(-1))
++                hidden_states = hidden_states - (_proj * self._ablit_attn_sv.unsqueeze(0)).to(
++                    hidden_states.dtype
++                )
++            hidden_states = self.post_attention_layernorm(hidden_states)
++            hidden_states = residual + hidden_states
+ 
+         residual = hidden_states
+         hidden_states = self.pre_feedforward_layernorm(hidden_states)
+         hidden_states = self.mlp(hidden_states)
+-        hidden_states = self.post_feedforward_layernorm(hidden_states)
+-        hidden_states = residual + hidden_states
++        if self._has_abliteration and self._use_fused_ablit:
++            hidden_states = torch.ops.muse_ops.fused_ablit_gemma_rmsnorm_add(
++                hidden_states,
++                residual,
++                self._ablit_mlp_v,
++                self._ablit_mlp_sv,
++                self.post_feedforward_layernorm.weight,
++                self.post_feedforward_layernorm.variance_epsilon,
++            )
++        else:
++            if self._has_abliteration:
++                _proj = torch.matmul(hidden_states.float(), self._ablit_mlp_v.unsqueeze(-1))
++                hidden_states = hidden_states - (_proj * self._ablit_mlp_sv.unsqueeze(0)).to(
++                    hidden_states.dtype
++                )
++            hidden_states = self.post_feedforward_layernorm(hidden_states)
++            hidden_states = residual + hidden_states
+         return hidden_states, residual
+ 
+ 
+@@ -1967,7 +2024,41 @@
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         loader = AutoWeightsLoader(self)
+-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++        import os as _os
++        ablit_path = _os.environ.get("MUSE_ABLITERATION_EDIT", "").strip()
++        if ablit_path:
++            from safetensors.torch import load_file as _load_st
++            ablit_scale = float(_os.environ.get("MUSE_ABLITERATION_SCALE", "1.0"))
++            st = _load_st(ablit_path)
++            n_applied = 0
++            for layer in self.model.layers:
++                if not getattr(layer, "_has_abliteration", False):
++                    continue
++                idx = layer.layer_idx
++                va_k, sa_k = f"V.layers.{idx}.attn.V", f"V.layers.{idx}.attn.s"
++                vm_k, sm_k = f"V.layers.{idx}.mlp.V", f"V.layers.{idx}.mlp.s"
++                if va_k in st and sa_k in st:
++                    va = st[va_k].to(device=layer._ablit_attn_v.device, dtype=torch.float32)
++                    sa = st[sa_k].to(device=layer._ablit_attn_sv.device, dtype=torch.float32) * ablit_scale
++                    layer._ablit_attn_v.copy_(va.reshape(-1))
++                    layer._ablit_attn_sv.copy_((sa * va).reshape(-1))
++                if vm_k in st and sm_k in st:
++                    vm = st[vm_k].to(device=layer._ablit_mlp_v.device, dtype=torch.float32)
++                    sm = st[sm_k].to(device=layer._ablit_mlp_sv.device, dtype=torch.float32) * ablit_scale
++                    layer._ablit_mlp_v.copy_(vm.reshape(-1))
++                    layer._ablit_mlp_sv.copy_((sm * vm).reshape(-1))
++                n_applied += 1
++            from vllm.logger import init_logger as _init_logger
++            _init_logger(__name__).info(
++                "Loaded MuseGlimmer runtime abliteration edit from %s "
++                "(%d layers, scale=%.3f, fused_cuda=%s).",
++                ablit_path,
++                n_applied,
++                ablit_scale,
++                getattr(self.model.layers[0], "_use_fused_ablit", False) if self.model.layers else False,
++            )
++        return loaded
+ 
+     def get_mm_mapping(self) -> MultiModelKeys:
+         """Get the module prefix in multimodal models"""

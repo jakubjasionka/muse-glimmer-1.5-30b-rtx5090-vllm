@@ -1,0 +1,372 @@
+--- /home/jakub/muse_glimmer_studio/.venv/lib/python3.12/site-packages/vllm/model_executor/layers/quantization/modelopt.py.orig	2026-12-21 16:15:01.810893485 +0100
++++ /home/jakub/muse_glimmer_studio/.venv/lib/python3.12/site-packages/vllm/model_executor/layers/quantization/modelopt.py	2026-12-21 17:23:41.894992356 +0100
+@@ -3429,13 +3429,33 @@
+         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
+ 
+         rt = RuntimeDtypes(self.input_dtype, self.out_dtype)
+-        self.kernel = select_linear_kernel(
+-            self.spec,
+-            layer,
+-            rt,
+-            weight_shape=self.fmt.kernel_weight_shape(layer),
+-            ctx=self.ctx,
+-        )
++        import os as _os
++        from vllm.compilation import backends as _comp_backends
++        _nvfp4_mode = _os.environ.get("MUSE_NVFP4_MODE", "stock").strip().lower()
++        if (
++            _nvfp4_mode in ("w4a4", "w4a4_all")
++            and _comp_backends.model_tag == "backbone"
++            and self.spec.weight == kNvfp4Static
++            and self.spec.activation is not None
++            and getattr(layer, "prefix", "").startswith("model.layers.")
++        ):
++            from vllm.model_executor.kernels.linear.nvfp4.base import (
++                NvFp4LinearLayerConfig,
++            )
++            from vllm.model_executor.kernels.linear.nvfp4.cutlass import (
++                CutlassNvFp4LinearKernel,
++            )
++            self.kernel = CutlassNvFp4LinearKernel(
++                NvFp4LinearLayerConfig(act_dtype=self.input_dtype)
++            )
++        else:
++            self.kernel = select_linear_kernel(
++                self.spec,
++                layer,
++                rt,
++                weight_shape=self.fmt.kernel_weight_shape(layer),
++                ctx=self.ctx,
++            )
+         if self.spec.weight == kInt8Static and isinstance(
+             self.kernel, MarlinLinearKernel
+         ):
+@@ -3594,6 +3614,15 @@
+ 
+     # NVFP4 family (W4A4 / W4A16).
+     ctx = CkptCtx(group_size=subcfg.group_size)
++    import os as _os
++    from vllm.compilation import backends as _comp_backends
++    _nvfp4_mode = _os.environ.get("MUSE_NVFP4_MODE", "stock").strip().lower()
++    _is_text_decoder_layer = (
++        prefix.startswith("model.layers.") and _comp_backends.model_tag == "backbone"
++    )
++    if _is_text_decoder_layer and _nvfp4_mode == "w4a16" and algo == "NVFP4":
++        # Override W4A4 MLP layers to pure W4A16 (drops on-disk input_scale cleanly).
++        return QuantSpec(weight=kNvfp4Static, activation=None), ctx, _DROP_INPUT_SCALE
+     if algo == "NVFP4":
+         # W4A4: static fp4 weight + dynamic fp4 activation (has a static global
+         # input scale). alpha = weight_gs * input_gs.
+@@ -3605,6 +3634,287 @@
+     raise NotImplementedError(f"resolve: unsupported ModelOpt linear algo {algo!r}")
+ 
+ 
++_MUSE_ATTN_SCALES_CACHE: dict[str, dict[str, torch.Tensor]] = {}
++
++
++def _load_muse_attn_scale(prefix: str, device: torch.device) -> torch.Tensor | None:
++    import os as _os
++    path = _os.environ.get(
++        "MUSE_ATTN_W4A4_SCALES",
++        "/mnt/e/models/muse_glimmer_1_5/attn_w4a4_scales.safetensors",
++    ).strip()
++    if not path or not _os.path.exists(path):
++        return None
++    if path not in _MUSE_ATTN_SCALES_CACHE:
++        from safetensors.torch import load_file as _load_st
++        _MUSE_ATTN_SCALES_CACHE[path] = _load_st(path)
++    t = _MUSE_ATTN_SCALES_CACHE[path].get(f"{prefix}.input_scale")
++    if t is None:
++        return None
++    return t.to(device=device, dtype=torch.float32).reshape(1).contiguous()
++
++
++@register_weight_loader_v2_supported_method
++class ModelOptDynamicNvFp4W4A4LinearMethod(ModelOptLinearMethod):
++    """W4A4 NVFP4 linear for W4A16_NVFP4 checkpoint layers (no on-disk input_scale).
++
++    Uses static calibrated per-layer input_scale when MUSE_ATTN_W4A4_SCALES is present
++    (zero amax reduction overhead, 100% immune to CUDA-Graph padding rows!), with safe
++    finite-masked dynamic fallback otherwise.
++    """
++
++    def __init__(self, ctx: CkptCtx) -> None:
++        super().__init__(
++            QuantSpec(weight=kNvfp4Static, activation=None),
++            ctx,
++            _DROP_INPUT_SCALE,
++        )
++
++    def create_weights(
++        self,
++        layer,
++        input_size_per_partition: int,
++        output_partition_sizes: list[int],
++        input_size: int,
++        output_size: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ) -> None:
++        del input_size, output_size
++        weight_loader = extra_weight_attrs.get("weight_loader")
++        layer.logical_widths = output_partition_sizes
++        layer.input_size_per_partition = input_size_per_partition
++        layer.output_size_per_partition = sum(output_partition_sizes)
++        shapes = Shapes(output_partition_sizes, input_size_per_partition, params_dtype)
++
++        self.wkey.create_weights(layer, WEIGHT, self.ctx, shapes, weight_loader)
++        self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
++
++        from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
++        from vllm.model_executor.kernels.linear.nvfp4.cutlass import (
++            CutlassNvFp4LinearKernel,
++        )
++
++        self.kernel = CutlassNvFp4LinearKernel(
++            NvFp4LinearLayerConfig(act_dtype=self.input_dtype)
++        )
++        layer.fp8_weight_only = False
++
++    def process_weights_after_loading(self, layer) -> None:
++        self.fmt.pre_process(layer)
++        self.wkey.process(layer, WEIGHT)
++        self.fmt.post_process(layer)
++        layer.is_w4a16_nvfp4 = False
++        self.kernel.process_weights_after_loading(layer)
++        replace_parameter(
++            layer,
++            "weight_global_scale",
++            layer.weight_global_scale.reshape(1).to(torch.float32).contiguous(),
++        )
++        _s = _load_muse_attn_scale(getattr(layer, "prefix", ""), layer.weight.device)
++        if _s is not None:
++            replace_parameter(layer, "input_global_scale", _s)
++            replace_parameter(
++                layer,
++                "input_global_scale_inv",
++                (1.0 / _s).to(torch.float32).contiguous(),
++            )
++            replace_parameter(
++                layer,
++                "alpha",
++                (layer.weight_global_scale * _s).reshape(1).to(torch.float32).contiguous(),
++            )
++            layer._has_static_attn_scale = True
++        else:
++            layer._has_static_attn_scale = False
++
++    def apply(self, layer, x, bias=None):
++        from vllm._custom_ops import cutlass_scaled_fp4_mm, scaled_fp4_quant
++        from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
++            slice_nvfp4_output,
++        )
++
++        output_size = layer.output_size_per_partition
++        orig_shape = x.shape
++        x_2d = x.reshape(-1, x.shape[-1])
++        if getattr(layer, "_has_static_attn_scale", False):
++            x_gs_inv = layer.input_global_scale_inv
++            alpha = layer.alpha
++        else:
++            xf = x_2d.float()
++            x_amax = torch.where(torch.isfinite(xf), xf.abs(), torch.zeros_like(xf)).amax().clamp(min=1e-12)
++            x_gs = (x_amax * (1.0 / 2688.0)).reshape(1)
++            x_gs_inv = (2688.0 / x_amax).reshape(1)
++            alpha = (layer.weight_global_scale * x_gs).reshape(1)
++        x_q, x_sf = scaled_fp4_quant(
++            x_2d,
++            x_gs_inv,
++            is_sf_swizzled_layout=True,
++            padded_n=layer.weight.shape[1] * 2,
++        )
++        fuse_bias = (
++            bias is not None
++            and self.kernel.bias_epilogue
++            and layer.weight.shape[0] == output_size
++        )
++        out = cutlass_scaled_fp4_mm(
++            x_q,
++            layer.weight,
++            x_sf,
++            layer.weight_scale,
++            alpha,
++            x.dtype,
++            bias=bias if fuse_bias else None,
++        )
++        out = slice_nvfp4_output(out, output_size)
++        if bias is not None and not fuse_bias:
++            out = out + bias
++        return out.view(*orig_shape[:-1], output_size)
++
++
++@register_weight_loader_v2_supported_method
++class ModelOptHybridStaticNvFp4LinearMethod(ModelOptLinearMethod):
++    """Zero-extra-VRAM hybrid NVFP4 linear for static-scale W4A4 checkpoint layers (MLP).
++
++    Stores weights ONCE in SM120 CUTLASS layout (weight + swizzled weight_scale).
++    Dispatches via opaque custom op muse_ops::nvfp4_hybrid_static_mm:
++      M <= MUSE_NVFP4_W4A16_MAX_M (default 32): zero-copy W4A16 (exact W4A16 precision!)
++      M >  MUSE_NVFP4_W4A16_MAX_M: static-scale SM120 CUTLASS W4A4 FP4 Tensor Cores!
++    """
++
++    def __init__(self, ctx: CkptCtx, w4a16_max_m: int = 32) -> None:
++        super().__init__(
++            QuantSpec(weight=kNvfp4Static, activation=kNvfp4Dynamic),
++            ctx,
++            None,
++        )
++        self.w4a16_max_m = int(w4a16_max_m)
++        import muse_sm120_ops as _muse_sm120_ops  # noqa: F401
++
++    def create_weights(
++        self,
++        layer,
++        input_size_per_partition: int,
++        output_partition_sizes: list[int],
++        input_size: int,
++        output_size: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ) -> None:
++        del input_size, output_size
++        weight_loader = extra_weight_attrs.get("weight_loader")
++        layer.logical_widths = output_partition_sizes
++        layer.input_size_per_partition = input_size_per_partition
++        layer.output_size_per_partition = sum(output_partition_sizes)
++        shapes = Shapes(output_partition_sizes, input_size_per_partition, params_dtype)
++
++        self.wkey.create_weights(layer, WEIGHT, self.ctx, shapes, weight_loader)
++        if self.akey:
++            self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
++        self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
++
++        from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
++        from vllm.model_executor.kernels.linear.nvfp4.cutlass import (
++            CutlassNvFp4LinearKernel,
++        )
++
++        self.kernel = CutlassNvFp4LinearKernel(
++            NvFp4LinearLayerConfig(act_dtype=self.input_dtype)
++        )
++        # Intentionally do NOT call expose_input_quant_key so x stays unquantized BF16
++        # (enabling zero-copy W4A16 at M <= w4a16_max_m).
++        layer.fp8_weight_only = False
++
++    def process_weights_after_loading(self, layer) -> None:
++        self.fmt.pre_process(layer)
++        self.wkey.process(layer, WEIGHT)
++        if self.akey:
++            self.akey.process(layer, ACT)
++        maybe_fuse_global_scales(layer)
++        self.fmt.post_process(layer)
++        layer.is_w4a16_nvfp4 = False
++        self.kernel.process_weights_after_loading(layer)
++        replace_parameter(
++            layer,
++            "weight_global_scale",
++            layer.weight_global_scale.reshape(1).to(torch.float32).contiguous(),
++        )
++        replace_parameter(
++            layer,
++            "input_global_scale_inv",
++            layer.input_global_scale_inv.reshape(1).to(torch.float32).contiguous(),
++        )
++        replace_parameter(
++            layer,
++            "alpha",
++            layer.alpha.reshape(1).to(torch.float32).contiguous(),
++        )
++
++    def apply(self, layer, x, bias=None):
++        out = torch.ops.muse_ops.nvfp4_hybrid_static_mm(
++            x,
++            layer.weight,
++            layer.weight_scale,
++            layer.weight_global_scale,
++            layer.input_global_scale_inv,
++            layer.alpha,
++            layer.output_size_per_partition,
++            self.w4a16_max_m,
++        )
++        if bias is not None:
++            out = out + bias
++        return out
++
++
++@register_weight_loader_v2_supported_method
++class ModelOptHybridDynamicNvFp4LinearMethod(ModelOptDynamicNvFp4W4A4LinearMethod):
++    """Zero-extra-VRAM hybrid NVFP4 linear for W4A16_NVFP4 checkpoint layers (Attention).
++
++    Stores weights ONCE in SM120 CUTLASS layout (weight + swizzled weight_scale).
++    Dispatches via opaque custom op muse_ops::nvfp4_hybrid_dynamic_mm:
++      M <= MUSE_NVFP4_W4A16_MAX_M (default 32): zero-copy W4A16 (exact W4A16 precision!)
++      M >  MUSE_NVFP4_W4A16_MAX_M: dynamic amax/2688 SM120 CUTLASS W4A4 FP4 Tensor Cores!
++    """
++
++    def __init__(self, ctx: CkptCtx, w4a16_max_m: int = 32) -> None:
++        super().__init__(ctx)
++        self.w4a16_max_m = int(w4a16_max_m)
++        import muse_sm120_ops as _muse_sm120_ops  # noqa: F401
++
++    def process_weights_after_loading(self, layer) -> None:
++        super().process_weights_after_loading(layer)
++        replace_parameter(
++            layer,
++            "weight_global_scale",
++            layer.weight_global_scale.reshape(1).to(torch.float32).contiguous(),
++        )
++
++    def apply(self, layer, x, bias=None):
++        if getattr(layer, "_has_static_attn_scale", False):
++            out = torch.ops.muse_ops.nvfp4_hybrid_static_mm(
++                x,
++                layer.weight,
++                layer.weight_scale,
++                layer.weight_global_scale,
++                layer.input_global_scale_inv,
++                layer.alpha,
++                layer.output_size_per_partition,
++                self.w4a16_max_m,
++            )
++        else:
++            out = torch.ops.muse_ops.nvfp4_hybrid_dynamic_mm(
++                x,
++                layer.weight,
++                layer.weight_scale,
++                layer.weight_global_scale,
++                layer.output_size_per_partition,
++                self.w4a16_max_m,
++            )
++        if bias is not None:
++            out = out + bias
++        return out
++
++
+ # Bespoke-method escape hatch. Almost every ModelOpt linear format is a
+ # (weight, activation) QuantKey pair handled by the generic ModelOptLinearMethod
+ # (optionally + a FormatScheme), so this stays empty. A format that genuinely
+@@ -3628,6 +3938,24 @@
+     mixed-precision dispatch, so a new format plugs in without editing either
+     `get_quant_method`.
+     """
++    import os as _os
++    from vllm.compilation import backends as _comp_backends
++    _nvfp4_mode = _os.environ.get("MUSE_NVFP4_MODE", "stock").strip().lower()
++    _is_backbone_layer = (
++        prefix.startswith("model.layers.") and _comp_backends.model_tag == "backbone"
++    )
++    if _is_backbone_layer and _nvfp4_mode in ("w4a4", "w4a4_all") and algo == "W4A16_NVFP4":
++        return ModelOptDynamicNvFp4W4A4LinearMethod(CkptCtx(group_size=config.group_size))
++    if _is_backbone_layer and _nvfp4_mode == "hybrid":
++        _max_m = int(_os.environ.get("MUSE_NVFP4_W4A16_MAX_M", "32"))
++        if algo == "NVFP4":
++            return ModelOptHybridStaticNvFp4LinearMethod(
++                CkptCtx(group_size=config.group_size), w4a16_max_m=_max_m
++            )
++        if algo == "W4A16_NVFP4":
++            return ModelOptHybridDynamicNvFp4LinearMethod(
++                CkptCtx(group_size=config.group_size), w4a16_max_m=_max_m
++            )
+     builder = LINEAR_METHOD_BUILDERS.get(algo)
+     if builder is not None:
+         return builder(config, prefix)

@@ -1,0 +1,146 @@
+--- vllm/v1/attention/backends/flashinfer.py.orig	2026-12-21 21:02:14.185636978 +0100
++++ vllm/v1/attention/backends/flashinfer.py	2026-12-21 21:02:51.973852991 +0100
+@@ -935,6 +935,12 @@
+     """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
+ 
+     wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
++    sm120_qo_indptr: torch.Tensor | None = None
++    sm120_kv_indptr: torch.Tensor | None = None
++    sm120_kv_indices: torch.Tensor | None = None
++    sm120_kv_last_page_len: torch.Tensor | None = None
++    sm120_page_size: int = 0
++    sm120_max_kv_len: int = 0
+ 
+ 
+ @dataclass(slots=True)
+@@ -2279,7 +2285,55 @@
+                         fixed_split_size=self.prefill_fixed_split_size,
+                         disable_split_kv=self.disable_split_kv,
+                     )
+-                attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
++                sm120_qo = None
++                sm120_kvi = None
++                sm120_kvidx = None
++                sm120_kvlast = None
++                sm120_ps = 0
++                sm120_max_kv = 0
++                if (
++                    not self.use_dcp
++                    and self.window_left < 0
++                    and self.head_dim == 128
++                    and (self.page_size % 64) == 0
++                    and attn_metadata.causal is True
++                    and not self.logits_soft_cap
++                    and not self.has_sinks
++                    and paged_kv_indices is not None
++                ):
++                    import muse_sm120_ops as _muse_ops
++
++                    if (
++                        _muse_ops.get_sm120_attn_variant() > 0
++                        and num_prefill_tokens >= _muse_ops.get_sm120_attn_min_q()
++                    ):
++                        sm120_qo = self.qo_indptr_prefill[
++                            : num_reqs + 1 - prefill_start
++                        ]
++                        torch.sub(
++                            qo_indptr[prefill_start : num_reqs + 1],
++                            qo_indptr[prefill_start],
++                            out=sm120_qo,
++                        )
++                        sm120_kvi = self.paged_kv_indptr.gpu[
++                            prefill_start : num_reqs + 1
++                        ]
++                        sm120_kvidx = paged_kv_indices
++                        sm120_kvlast = self.paged_kv_last_page_len.gpu[
++                            prefill_start:num_reqs
++                        ]
++                        sm120_ps = self.page_size
++                        sm120_max_kv = int(kv_lens_prefill_cpu.max().item())
++
++                attn_metadata.prefill = FIPrefill(
++                    wrapper=prefill_wrapper,
++                    sm120_qo_indptr=sm120_qo,
++                    sm120_kv_indptr=sm120_kvi,
++                    sm120_kv_indices=sm120_kvidx,
++                    sm120_kv_last_page_len=sm120_kvlast,
++                    sm120_page_size=sm120_ps,
++                    sm120_max_kv_len=sm120_max_kv,
++                )
+ 
+             if use_mm_prefix:
+                 # Planned beside the causal path above, which groups whose
+@@ -2959,15 +3013,64 @@
+                             out=out_prefill,
+                         )
+                     else:
+-                        prefill_wrapper.run(
+-                            prefill_query,
+-                            kv_cache_for_fi,
+-                            q_scale=self.get_q_scale(layer, prefill_query.dtype),
+-                            k_scale=layer._k_scale_float,
+-                            v_scale=layer._v_scale_float,
+-                            out=out_prefill,
+-                            kv_cache_sf=kv_cache_sf,
+-                        )
++                        _used_sm120 = False
++                        _fp = attn_metadata.prefill
++                        if (
++                            _fp.sm120_qo_indptr is not None
++                            and not self.is_kvcache_nvfp4
++                            and self.sinks is None
++                            and prefill_query.dtype == torch.bfloat16
++                            and out_prefill.dtype == torch.bfloat16
++                            and kv_cache_for_fi[0].dtype == torch.float8_e4m3fn
++                            and prefill_query.stride(-1) == 1
++                            and out_prefill.stride(-1) == 1
++                            and kv_cache_for_fi[0].stride(-1) == 1
++                            and kv_cache_for_fi[1].stride(-1) == 1
++                            and not torch.cuda.is_current_stream_capturing()
++                        ):
++                            import muse_sm120_ops as _muse_ops
++
++                            _v = _muse_ops.get_sm120_attn_variant()
++                            if _v > 0:
++                                logger.info_once(
++                                    "Muse SM120 Paged Prefill Attention active: "
++                                    "variant=%s (layout=%s, page_size=%d, min_q=%d)",
++                                    "fp16" if _v == 1 else "fp8",
++                                    get_flashinfer_layout_string(kv_cache_layout),
++                                    _fp.sm120_page_size,
++                                    _muse_ops.get_sm120_attn_min_q(),
++                                )
++                                _muse_ops.muse_sm120_paged_prefill_attn(
++                                    _v,
++                                    prefill_query,
++                                    kv_cache_for_fi[0],
++                                    kv_cache_for_fi[1],
++                                    out_prefill,
++                                    _fp.sm120_qo_indptr,
++                                    _fp.sm120_kv_indptr,
++                                    _fp.sm120_kv_indices,
++                                    _fp.sm120_kv_last_page_len,
++                                    _fp.sm120_page_size,
++                                    self.scale
++                                    * self.get_q_scale(layer, prefill_query.dtype),
++                                    layer._k_scale_float,
++                                    layer._v_scale_float,
++                                    kv_layout=get_flashinfer_layout_string(
++                                        kv_cache_layout
++                                    ),
++                                    max_kv_len=_fp.sm120_max_kv_len,
++                                )
++                                _used_sm120 = True
++                        if not _used_sm120:
++                            prefill_wrapper.run(
++                                prefill_query,
++                                kv_cache_for_fi,
++                                q_scale=self.get_q_scale(layer, prefill_query.dtype),
++                                k_scale=layer._k_scale_float,
++                                v_scale=layer._v_scale_float,
++                                out=out_prefill,
++                                kv_cache_sf=kv_cache_sf,
++                            )
+ 
+                     if needs_fp8_out_prefill:
+                         output[
