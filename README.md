@@ -1,12 +1,13 @@
 # Muse-Glimmer-1.5-30B-NVFP4 on a Single RTX 5090 (`sm_120`)
 
-Full-stack **1M-context (`1,048,576` tokens, FP8 KV)**, **Vision Tower**, **DFlash-2 (`K=15`) speculative decoding**, **OpenUncensored runtime abliteration**, and **custom SM120 CUDA kernels** for **`meta-models/Muse-Glimmer-1.5-30B-NVFP4`** in vLLM on a single consumer **NVIDIA GeForce RTX 5090 (32 GiB VRAM)**.
+Full-stack **1M-context (`1,048,576` tokens, FP8 KV)**, **Dynamic Elastic RAM-only Cold KV Offloading (`40 GiB` / `~6.3M` tokens over PCIe 5.0)**, **Vision Tower**, **DFlash-2 (`K=15`) speculative decoding**, **OpenUncensored runtime abliteration**, and **custom SM120 CUDA kernels** for **`meta-models/Muse-Glimmer-1.5-30B-NVFP4`** in vLLM on a single consumer **NVIDIA GeForce RTX 5090 (32 GiB VRAM)**.
 
 ### Headline Numbers (Single RTX 5090, `sm_120`, 600 W cap)
 
 | Metric | Stock / W4A16 Baseline | **This Stack (`hybrid_cal` + SM120 `fp8` Attn)** | Improvement |
 |---|---:|---:|---|
-| **Context Capacity (8-bit FP8 KV)** | `1,048,576` target | **`1,210,624` KV tokens (`1.15×` 1M)** + Vision + DFlash-2 + 2.8 GiB free | Full 1M fits on 32 GiB |
+| **Context Capacity (8-bit FP8 KV)** | `1,048,576` target | **`1,208,255` VRAM KV (`1.15×` 1M)** + **`~6.3M` Dynamic RAM Cold KV (`40 GiB` ceiling)** | **0.00 GiB RAM at idle** |
+| **417K VRAM-Evicted Reload (PCIe 5.0)** | `60.24–60.72 s` cold prefill | **`0.685–0.804 s` (`518K–608K` eff. tok/s)** (`19.5–19.8 GB/s` H2D, `23.3 GB/s` D2H) | **`75.5–87.9×` faster (EXACT)** |
 | **Prefill @ 10.3K** | 4,659 tok/s (W4A16) | **`16,216 tok/s` (`0.64 s`)** | **3.48×** vs W4A16 |
 | **Prefill @ 162.9K** | 7,115 tok/s (FlashInfer) | **`10,902 tok/s` (`14.95 s`)** | **1.53×** vs FI (**3.19×** vs W4A16) |
 | **Prefill @ 325.7K** | 4,449 tok/s (`73.2 s`, FI) | **`7,914 tok/s` (`41.16 s`)** | **1.78×** (-32.1 s, EXACT Needle) |
@@ -52,6 +53,17 @@ Using `--max-num-batched-tokens 4096 --long-prefill-token-threshold 256 --schedu
 - **0% single-user prefill loss** (vLLM bypasses `long_prefill_token_threshold` when `num_eligible_reqs <= 1`).
 - **15.8× lower mixed-load TTFT P50/P99** (`500.5 / 526.4 ms` vs `7,967 / 8,328 ms`) and continuous `89 ms` max inter-token gap while two heavy 24K–30K background prefills run concurrently.
 
+### 5. Dynamic Elastic RAM-Only Cold KV Offloading (`patches/muse_glimmer_dynamic_kv_offload.patch`)
+
+Turns idle host RAM (`62 GiB`) into an elastic, **RAM-only** cold KV cache (strictly no disk/NVMe tier) over **PCIe 5.0 ×16** while protecting the OS from OOM/swapping:
+- **Zero `/dev/shm` Cap & Zero Idle Bloat:** Replaces stock `/dev/shm` files (`32 GiB` tmpfs cap + eager full pinning) with a `MAP_PRIVATE | MAP_ANONYMOUS` virtual reservation (`40 GiB` ceiling = `162 × 253.5 MiB` slabs ≈ **`~6.3M` tokens**) consuming **`0.00 GiB` physical RAM at startup**.
+- **Lazy On-Demand Slab Pinning + 1-Slab Background Pre-Pin:** Slabs are faulted (`MADV_POPULATE_WRITE`) and CUDA-registered (`cudaHostRegister`) only when first used, with packed lowest-slab allocation and 1-slab background pre-pinning ahead of demand (`~23.3 GB/s` async `GPU→RAM` store, `~19.5–19.8 GB/s` `RAM→GPU` reload).
+- **Real-Time Linux `/proc/meminfo` Pressure Governor:** Polls `MemAvailable` every `0.25 s` (even while vLLM is idle) using vLLM's `manager.lock` exclusion protocol. When OS headroom falls below `MUSE_KV_RAM_RESERVE_GB` (default `12 GiB`), cold `ref_cnt == 0` slabs are evicted, unregistered (`cudaHostUnregister`), and immediately returned to Linux via `madvise(MADV_DONTNEED)` (`~10 ms/slab`) — verified under a live `35.4 GiB` RAM pressure balloon (`12.13 → 6.19 GiB` pinned, `15.60 → 9.64 GiB` `VmRSS`, `MemAvailable` held at `12.1 GiB`, `0 MiB` swap growth, uninterrupted serving).
+- **Three Upstream vLLM Fixes Included:**
+  1. `DFlashSlidingWindowManager.reachable_block_mask` + `_num_unbacked_leading_blocks`: anchors DFlash-2's `64`-token drafter window at `hit_tokens` (512-aligned) instead of `boundary_tokens`, fixing an **87.5% (`7/8`) spurious RAM-reload miss** whenever `prompt_tokens % 512 >= 64` (verified `75.5×` reload on worst-case `rem=511`!).
+  2. Excludes local `OffloadingConnector` from disaggregated `enable_mm_embeds=True` auto-activation, saving **`2.13 GiB` VRAM** on multimodal models with `video=0`.
+  3. Exempts `KVCacheAccess.IN_PROCESS` connectors from the `expandable_segments:True` rejection, retaining the full **`1,208,255` VRAM KV tokens** without `--enable-cumem-allocator` overhead.
+
 ---
 
 ## Repository Layout
@@ -65,6 +77,8 @@ Using `--max-num-batched-tokens 4096 --long-prefill-token-threshold 256 --schedu
 | `patches/muse_glimmer_abliteration.patch` | vLLM patch adding runtime abliteration hook + fused CUDA norm |
 | `patches/muse_glimmer_nvfp4_mode.patch` | vLLM patch adding `MUSE_NVFP4_MODE=hybrid\|w4a4\|w4a16\|stock` + static attention scale loader |
 | `patches/muse_glimmer_sm120_attn.patch` | vLLM `flashinfer.py` patch dispatching global prefill attention to `muse_sm120_attn` (`fp8`/`fp16`/`off`) |
+| `patches/muse_glimmer_dynamic_kv_offload.patch` | Dynamic elastic RAM-only slab pool, `/proc/meminfo` OS pressure governor, `DFlashSlidingWindowManager` alignment fix, and multimodal/`IN_PROCESS` VRAM fixes |
+| `bench_kv_offload.py` | End-to-end verification of idle 0-RSS startup, 1.7M VRAM overflow → PCIe 5.0 RAM reload (`75–88×`, EXACT Needle), live OS pressure balloon shrink/regrow, and zero-regression decode/Vision |
 | `calibrate_attn_scales.py` | Out-of-distribution static `input_scale` calibrator for 156 attention NVFP4 projections |
 | `start_muse_glimmer.sh` | Production vLLM launcher (`:8005`) with 1M FP8 KV, Vision, DFlash-2, Hybrid NVFP4, SM120 `fp8` Attn |
 | `priority_gateway.py` | SeedInfer-style OpenAI reverse proxy (`:8006 -> :8005`) injecting request priority by prompt size |
@@ -94,10 +108,11 @@ bash build_kernels.sh
 SITE=$(python -c "import site; print(site.getsitepackages()[0])")
 ln -sf "$(pwd)/muse_sm120_ops.py" "$SITE/muse_sm120_ops.py"
 
-# 3. Apply the 3 reproducible vLLM patches
+# 3. Apply the 4 reproducible vLLM patches
 (cd "$SITE" && patch -p0 < "$(pwd)/patches/muse_glimmer_abliteration.patch")
 (cd "$SITE" && patch -p0 < "$(pwd)/patches/muse_glimmer_nvfp4_mode.patch")
 (cd "$SITE" && patch -p0 < "$(pwd)/patches/muse_glimmer_sm120_attn.patch")
+(cd "$SITE" && patch -p1 < "$(pwd)/patches/muse_glimmer_dynamic_kv_offload.patch")
 ```
 
 ### 3. Calibrate Static Attention W4A4 Scales (One-Time, ~15s)
@@ -125,6 +140,8 @@ MUSE_SM120_ATTN_MODE=fp8  bash start_muse_glimmer.sh  # Default: 514T FP8->FP16 
 MUSE_SM120_ATTN_MODE=fp16 bash start_muse_glimmer.sh  # 324T FP16->FP16 global prefill (cos=0.999996)
 MUSE_SM120_ATTN_MODE=off  bash start_muse_glimmer.sh  # Stock FlashInfer attention (204T)
 MUSE_NVFP4_MODE=w4a16     bash start_muse_glimmer.sh  # Pure W4A16 (zero activation quant, PPL 2.7745)
+KV_OFFLOAD_RAM_MAX_GB=40 MUSE_KV_RAM_RESERVE_GB=12 bash start_muse_glimmer.sh  # Default: elastic 0..40 GiB RAM KV cache
+KV_OFFLOAD_RAM_MAX_GB=0   bash start_muse_glimmer.sh  # Disable RAM cold KV offloading
 ```
 
 ---

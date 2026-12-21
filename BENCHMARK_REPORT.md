@@ -14,7 +14,7 @@
 | **Speculative Drafter** | `/mnt/e/models/muse_glimmer_1_5/Muse-Glimmer-1.5-30B-NVFP4-assistant` (`DFlash-2`, `K=15`, 5 layers) | `HummingNvFp4LinearKernel` (W4A16, isolated via `model_tag == "backbone"` check) | included above (1.87 GB on disk) |
 | **Runtime Abliteration** | `/mnt/e/models/muse_glimmer_1_5/abliteration/abliteration_edit.safetensors` (`OpenUncensored`, 52 layers, `s=1.0`) | Fused single-pass FP32 CUDA kernel `fused_ablit_gemma_rmsnorm_add` (`3.76 us @ M=16`) | 2.77 MB |
 | **Static Attention Scales** | `/mnt/e/models/muse_glimmer_1_5/attn_w4a4_scales.safetensors` (156 projections) | Calibrated FP32 `input_scale = 1.05 * amax / 2688.0` (out-of-distribution corpus) | 624 B |
-| **KV Cache (8-bit FP8)** | `--kv-cache-dtype fp8 --max-model-len 1048576` (`--limit-mm-per-prompt '{"image":8,"video":0}'`) | `1,208,255–1,218,205` KV tokens (**`1.15×–1.16×` full 1,048,576 context**) | 8.10–8.16 GiB |
+| **KV Cache (8-bit FP8 + Dynamic RAM)** | `--kv-cache-dtype fp8 --max-model-len 1048576 --kv-offloading-backend native --kv-offloading-size 40` (`MUSE_KV_OFFLOAD_DYNAMIC=1`) | **`1,208,255` VRAM KV tokens (`1.15×` 1M)** + **`0..40 GiB` (`~6.3M` tok) elastic RAM cold KV** (0 B at idle, 0 B `/dev/shm`) | 8.09 GiB VRAM (`0.00 GiB` RAM at idle) |
 | **Free Headroom** | `--gpu-memory-utilization 0.90` | Available for multi-image Vision activations & `prompt_logprobs` | ~2.94 GiB |
 
 ---
@@ -47,6 +47,16 @@
      - **Variant 1 (`MUSE_SM120_ATTN_MODE=fp16`):** Pre-dequantizes FP8 KV → FP16 once per tile in SMEM; hardware `ldmatrix.x4.trans` eliminates software V transpose; achieves **310–375 TFLOPs (`1.47–1.78×` FlashInfer)** with **`cos = 0.999996`**.
      - **Variant 2 (`MUSE_SM120_ATTN_MODE=fp8`, Production Default):** Direct FP8 E4M3 KV reads (zero dequant), `B_c=128`, streaming tile-max-normalized FP8 P quantization (`P_peak == 16.0`, 10 full FP8 octaves, guaranteed overflow-proof); achieves **490–525 TFLOPs (`2.40–2.52×` FlashInfer)** with **`cos = 0.99945`**.
    - Strictly gated in `flashinfer.py` to the **13 full global NoPE layers** (`window_left < 0`, `causal=True`, `mm_wrapper is None`, `num_prefill_tokens >= 128`); all 39 SWA layers, bidirectional Vision prefixes, and XQA decode remain untouched on FlashInfer.
+
+5. **Dynamic Elastic RAM-Only Cold KV Cache Offloading (`patches/muse_glimmer_dynamic_kv_offload.patch`, `vllm/v1/kv_offload/cpu/dynamic_ram.py`)**  
+   - **Motivation:** Leverage `62 GiB` host RAM over **PCIe Gen 5 ×16** without touching NVMe/disk and without statically locking 30+ GiB of RAM or hitting Linux's `32 GiB` `/dev/shm` tmpfs cap.
+   - **Architecture:**
+     - Allocates a private `MAP_PRIVATE | MAP_ANONYMOUS` virtual reservation (`40.00 GiB` ceiling = `162 × 253.5 MiB` slabs, `78` chunks/slab, `12,603` total chunks ≈ **`~6.3M` tokens**) costing **`0.00 GiB` physical RSS at startup** and **`0 B` in `/dev/shm`**.
+     - Slab-packed chunk allocator packs live chunks into lowest-index active slabs; `CPUOffloadingWorker` lazily faults (`MADV_POPULATE_WRITE`) and CUDA-registers (`cudaHostRegister`) slabs on first DMA (`~48 ms/slab`), assisted by a strictly bounded 1-slab background pre-pinner (`MUSE_KV_RAM_PREPIN_AHEAD=1`).
+     - Background OS pressure governor (`vllm_dynamic_kv_ram_governor`, `poll=0.25 s`) reads `/proc/meminfo` `MemAvailable` and uses vLLM's `manager.lock` exclusion protocol: when `MemAvailable < MUSE_KV_RAM_RESERVE_GB` (`12.0 GiB`), it immediately evicts highest-index idle (`ref_cnt == 0`) slabs, drops `manager.lock`, and executes `cudaHostUnregister` + `madvise(MADV_DONTNEED)` (`~10–13 ms/slab`), returning physical pages to Linux immediately even while vLLM is idle.
+   - **Three upstream vLLM compatibility fixes included in the same patch:**
+     - `DFlashSlidingWindowManager.reachable_block_mask` + `_num_unbacked_leading_blocks`: anchors DFlash-2's `64`-token drafter window at `hit_tokens` (512-aligned) instead of `boundary_tokens`, eliminating an **87.5% (`7/8`) spurious RAM-reload cache miss** when `prompt_tokens % 512 >= 64`.
+     - `vllm/config/vllm.py`: excludes local `OffloadingConnector` from `enable_mm_embeds=True` auto-activation (preventing `2.13 GiB` VRAM waste on disabled `video: 0` embeddings) and allows `expandable_segments:True` for `KVCacheAccess.IN_PROCESS` connectors (keeping full `8.09 GiB` / `1.21M` VRAM KV without `--enable-cumem-allocator`).
 
 ---
 
@@ -144,7 +154,36 @@ Note: vLLM's `--long-prefill-token-threshold` is **automatically bypassed when o
 
 ---
 
-## 6. Production Endpoints & Quick Usage
+## 6. Dynamic Elastic RAM-Only Cold KV Offloading Benchmark (`bench_kv_offload.py`)
+
+Verified end-to-end on the full production stack (`hybrid_cal` + SM120 `fp8` attention + `HND` layout + Vision + `DFlash-2 K=15` + Abliteration + `1,208,255` VRAM FP8 KV + `40 GiB` elastic RAM ceiling, `reserve=12.0 GiB`, `slab=256 MiB`, `poll=0.25 s`). Raw data: `results/kv_offload_bench.json`.
+
+### 6.1 Real VRAM Overflow (`1.70M > 1.21M` VRAM) → PCIe 5.0 RAM Reload + `EXACT` Needle
+
+Four unique `417K–432K`-token documents (`1,697,532` total tokens > `1,208,255` GPU VRAM capacity) were ingested sequentially, forcing `DOC-ALPHA` and `DOC-BETA` (`rem = 511 mod 512`, worst-case DFlash-2 alignment!) completely out of GPU VRAM into dynamic host RAM, then re-queried via multi-turn follow-up prompts:
+
+| Phase / Document | Prompt Tokens | Cached Tokens | TTFT | Effective Prefill Speed | PCIe 5.0 Transfer (`GB` @ `GB/s`) | Dynamic RAM Pinned / `EngineCore` RSS | Needle |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Idle Startup** | — | — | — | — | `0 B` in `/dev/shm` | **`0.00 GiB` (`0/162` slabs)** / `3.45 GiB` | — |
+| **Cold `DOC-ALPHA`** (`rem=1`) | 416,769 | 0 | 60.24 s | 6,918 tok/s | D2H `2.86 GB` @ **`23.20 GB/s`** | `3.71 GiB` (15 slabs) / `7.17 GiB` | **EXACT** |
+| **Cold `DOC-BETA`** (`rem=511`) | 416,767 | 0 | 60.72 s | 6,864 tok/s | D2H `2.85 GB` @ **`23.28 GB/s`** | `6.44 GiB` (26 slabs) / `9.90 GiB` | **EXACT** |
+| **Cold `DOC-GAMMA`** | 431,996 | 0 | 64.45 s | 6,703 tok/s | D2H `2.96 GB` @ **`23.36 GB/s`** | `9.16 GiB` (37 slabs) / `12.63 GiB` | **EXACT** |
+| **Cold `DOC-DELTA`** | 432,000 | 0 | 64.52 s | 6,696 tok/s | D2H `2.96 GB` @ **`23.32 GB/s`** | `12.13 GiB` (49 slabs) / `15.60 GiB` | **EXACT** |
+| **RAM Reload `DOC-ALPHA`** (multi-turn) | 416,814 | **416,768 (99.99%)** | **`0.685 s`** | **`608,102 tok/s` (`87.9×` vs cold!)** | H2D `2.86 GB` in **`146.6 ms` (`19.49 GB/s`)** | `12.13 GiB` / `15.60 GiB` | **EXACT** |
+| **RAM Reload `DOC-BETA`** (`rem=511`, multi-turn) | 416,812 | **416,256 (99.87%)** | **`0.804 s`** | **`518,415 tok/s` (`75.5×` vs cold!)** | H2D `2.85 GB` in **`144.4 ms` (`19.76 GB/s`)** | `12.13 GiB` / `15.60 GiB` | **EXACT** (`TITAN-519034-Q`) |
+
+### 6.2 Live OS Memory-Pressure Shrink, Serving Continuity & Regrow (`35.4 GiB` Balloon)
+
+| Stage | Dynamic Pinned RAM | Active / Pinned Slabs | `EngineCore VmRSS` | Linux `MemAvailable` | Delta Swap (During Shrink) | Serving Status |
+|---|---:|---:|---:|---:|---:|---|
+| **Pre-Pressure (4×420K cached)** | `12.13 GiB` | `48 / 49` (`3,728` chunks) | `15.60 GiB` | `40.87 GiB` | — | Healthy |
+| **Balloon crosses `12.0 GiB` reserve (`t=+13.0..15.5s`)** | `12.13 → 6.19 GiB` (**`-5.94 GiB`**) | `48 → 25` slabs | `15.60 → 9.64 GiB` (**`-5.96 GiB`**) | Held **`11.62–12.14 GiB`** | **`+0.0 MiB`** (`3531.6 → 3531.6 MiB`) | Live prompt **`OK` in `0.33 s`** |
+| **Post-Pressure Release (`MemAvail=47.28 GiB`)** | `6.44 → 7.18 GiB` (80K doc) | `target` recovered `161/162` | Regrew cleanly | `47.28 GiB` | `0 MiB` | **EXACT** (`PHOENIX-771204-R`) |
+| **Zero-Regression Check via `:8006`** | Math `c=1`: **`447.6 tok/s`** (`TTFT 53.9 ms`, `AL=7.31`) | Vision OCR: **`EXACT`** (`TTFT 226.6 ms`) | — | — | — | **0% Regression** |
+
+---
+
+## 7. Production Endpoints & Quick Usage
 
 - **Direct vLLM OpenAI API:** `http://127.0.0.1:8005/v1` (model: `muse-glimmer-1.5-30b-uncensored-nvfp4`)
 - **SeedInfer Priority Gateway (recommended for mixed clients):** `http://127.0.0.1:8006/v1` (auto-injects `priority=0` for interactive/short prompts `<= 24K chars`, `priority=5` for medium, `priority=10` for heavy long-context background prompts)
@@ -161,7 +200,9 @@ Note: vLLM's `--long-prefill-token-threshold` is **automatically bypassed when o
   - `patches/muse_glimmer_abliteration.patch`
   - `patches/muse_glimmer_nvfp4_mode.patch`
   - `patches/muse_glimmer_sm120_attn.patch`
+  - `patches/muse_glimmer_dynamic_kv_offload.patch`
   - `muse_sm120_ops.cu` / `muse_sm120_attn.cu` / `build_kernels.sh` / `muse_sm120_ops.py`
   - `calibrate_attn_scales.py` → `/mnt/e/models/muse_glimmer_1_5/attn_w4a4_scales.safetensors`
   - `priority_gateway.py`
+  - `bench_kv_offload.py` → `results/kv_offload_bench.json`
   - Raw benchmark JSONs in `results/` and `results/sched_sweep/`.

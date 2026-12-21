@@ -36,6 +36,15 @@ MUSE_ABLITERATION_EDIT="${MUSE_ABLITERATION_EDIT-/mnt/e/models/muse_glimmer_1_5/
 MUSE_ABLITERATION_SCALE="${MUSE_ABLITERATION_SCALE:-1.0}"
 MUSE_SM120_ATTN_MODE="${MUSE_SM120_ATTN_MODE:-fp8}"
 MUSE_SM120_ATTN_MIN_Q="${MUSE_SM120_ATTN_MIN_Q:-128}"
+KV_OFFLOAD_RAM_MAX_GB="${KV_OFFLOAD_RAM_MAX_GB:-40}"
+MUSE_KV_OFFLOAD_DYNAMIC="${MUSE_KV_OFFLOAD_DYNAMIC:-1}"
+MUSE_KV_RAM_RESERVE_GB="${MUSE_KV_RAM_RESERVE_GB:-12}"
+MUSE_KV_RAM_MIN_GB="${MUSE_KV_RAM_MIN_GB:-0}"
+MUSE_KV_RAM_SLAB_MB="${MUSE_KV_RAM_SLAB_MB:-256}"
+MUSE_KV_RAM_HYSTERESIS_GB="${MUSE_KV_RAM_HYSTERESIS_GB:-1.5}"
+MUSE_KV_RAM_POLL_SEC="${MUSE_KV_RAM_POLL_SEC:-0.25}"
+MUSE_KV_RAM_PREPIN_AHEAD="${MUSE_KV_RAM_PREPIN_AHEAD:-1}"
+MUSE_KV_RAM_STATUS_FILE="${MUSE_KV_RAM_STATUS_FILE:-/tmp/vllm_muse_dynamic_ram_status.json}"
 LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-256}"
 LONG_PREFILL_ADAPTIVE="${LONG_PREFILL_ADAPTIVE:-0}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-}"
@@ -77,7 +86,7 @@ export CUDA_HOME="$VENV/lib/python3.12/site-packages/nvidia/cu13"
 export PATH="$VENV/bin:$CUDA_HOME/bin:$PATH"
 export FLASHINFER_CUDA_ARCH_LIST="12.0f"
 export TORCH_CUDA_ARCH_LIST="12.0"
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:True}"
 export VLLM_CACHE_ROOT="$CACHE_BASE/vllm_${MUSE_NVFP4_MODE}"
 export FLASHINFER_WORKSPACE_BASE="$CACHE_BASE/flashinfer"
 export TRITON_CACHE_DIR="$CACHE_BASE/triton"
@@ -101,6 +110,14 @@ export MUSE_ABLITERATION_EDIT
 export MUSE_ABLITERATION_SCALE
 export MUSE_SM120_ATTN_MODE
 export MUSE_SM120_ATTN_MIN_Q
+export MUSE_KV_OFFLOAD_DYNAMIC
+export MUSE_KV_RAM_RESERVE_GB
+export MUSE_KV_RAM_MIN_GB
+export MUSE_KV_RAM_SLAB_MB
+export MUSE_KV_RAM_HYSTERESIS_GB
+export MUSE_KV_RAM_POLL_SEC
+export MUSE_KV_RAM_PREPIN_AHEAD
+export MUSE_KV_RAM_STATUS_FILE
 
 NVIDIA_LIBS=$(find "$VENV/lib/python3.12/site-packages/nvidia" -maxdepth 2 -type d -name lib 2>/dev/null | paste -sd: -)
 export LD_LIBRARY_PATH="${NVIDIA_LIBS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -161,6 +178,16 @@ if [ -n "$ATTENTION_BACKEND" ]; then
     CMD+=(--attention-backend "$ATTENTION_BACKEND")
 fi
 
+KV_OFFLOAD_DESC="off"
+if [ -n "$KV_OFFLOAD_RAM_MAX_GB" ] && awk "BEGIN {exit !($KV_OFFLOAD_RAM_MAX_GB > 0)}" 2>/dev/null; then
+    CMD+=(--kv-offloading-backend native --kv-offloading-size "$KV_OFFLOAD_RAM_MAX_GB")
+    if [ "$MUSE_KV_OFFLOAD_DYNAMIC" = "1" ]; then
+        KV_OFFLOAD_DESC="ram_dynamic(max=${KV_OFFLOAD_RAM_MAX_GB}G,res=${MUSE_KV_RAM_RESERVE_GB}G,slab=${MUSE_KV_RAM_SLAB_MB}M)"
+    else
+        KV_OFFLOAD_DESC="ram_static(${KV_OFFLOAD_RAM_MAX_GB}G)"
+    fi
+fi
+
 if [ "${SPEC_TOKENS}" -gt 0 ] 2>/dev/null; then
     if [ ! -d "$DFLASH_MODEL" ]; then
         echo "ERROR: DFlash-2 model dir not found: $DFLASH_MODEL" >&2
@@ -177,7 +204,7 @@ if [ -n "$EXTRA_ARGS" ]; then
     CMD+=($EXTRA_ARGS)
 fi
 
-echo "Starting Muse-Glimmer-1.5-30B-NVFP4 on :${PORT} | nvfp4=${MUSE_NVFP4_MODE} sm120_attn=${MUSE_SM120_ATTN_MODE} lin_be=${LINEAR_BACKEND:-auto} kv=${KV_DTYPE} len=${MAX_MODEL_LEN} seqs=${MAX_NUM_SEQS} batched=${MAX_BATCHED_TOKENS} sched=${SCHEDULING_POLICY} vision=${ENABLE_VISION} spec=${SPEC_DESC} ablit=${MUSE_ABLITERATION_EDIT:+on} util=${GPU_MEM_UTIL}"
+echo "Starting Muse-Glimmer-1.5-30B-NVFP4 on :${PORT} | nvfp4=${MUSE_NVFP4_MODE} sm120_attn=${MUSE_SM120_ATTN_MODE} lin_be=${LINEAR_BACKEND:-auto} kv=${KV_DTYPE} offload=${KV_OFFLOAD_DESC} len=${MAX_MODEL_LEN} seqs=${MAX_NUM_SEQS} batched=${MAX_BATCHED_TOKENS} sched=${SCHEDULING_POLICY} vision=${ENABLE_VISION} spec=${SPEC_DESC} ablit=${MUSE_ABLITERATION_EDIT:+on} util=${GPU_MEM_UTIL}"
 if [ "$FOREGROUND" = "1" ]; then
     exec "${CMD[@]}"
 else

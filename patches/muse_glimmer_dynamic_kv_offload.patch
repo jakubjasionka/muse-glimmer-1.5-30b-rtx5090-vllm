@@ -1,0 +1,1450 @@
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1541,6 +1541,8 @@
+             return
+         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+             return
++        if self.kv_transfer_config.kv_cache_access() == KVCacheAccess.IN_PROCESS:
++            return
+ 
+         raise ValueError(
+             f"KV connector {self.kv_transfer_config.kv_connector} is "
+@@ -3406,7 +3408,11 @@
+         ec_config = self.ec_transfer_config
+         kv_config = self.kv_transfer_config
+         is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
+-        is_kv_consumer = kv_config is not None and kv_config.is_kv_consumer
++        is_kv_consumer = (
++            kv_config is not None
++            and kv_config.is_kv_consumer
++            and kv_config.kv_connector != "OffloadingConnector"
++        )
+         # Derived, so overwrite unconditionally rather than honouring a value
+         # that was set by hand.
+         # A language-model-only KV consumer (text-only P/D) stays text-only
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1663,9 +1663,21 @@
+     token, and everything from `h` on is recomputed.
+     """
+ 
++    @classmethod
++    def _max_boundary_blocks(
++        cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
++    ) -> int:
++        # Reserve up to one coarse full-attention alignment segment (e.g. 512)
++        # so the drafter tail backed for KV offloading stays within budget.
++        return 16
++
+     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+-        # Draft steps read only from the tail below the target tokens.
+-        return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
++        # Draft steps read from the tail below the target tokens; also back up
++        # to one coarse scheduler_block_size earlier so KV offloading (which
++        # aligns multi-group reloads to scheduler_block_size) has all drafter
++        # window blocks available regardless of prompt_tokens % scheduler_block_size.
++        tail = self.tail_tokens + self.scheduler_block_size
++        return max(num_tokens_main_model - tail, 0) // self.block_size
+ 
+     @classmethod
+     def find_longest_cache_hit(
+@@ -1748,7 +1760,10 @@
+         mask = [False] * (end_block - start_block)
+         for boundary_tokens in reachable_boundaries:
+             hit_tokens = boundary_tokens // alignment_tokens * alignment_tokens
+-            first_read = max(boundary_tokens + 1 - num_retained_tokens, 0)
++            # Anchor first_read at hit_tokens (not boundary_tokens) so KV
++            # offloading's sliding-window lookup at hit_tokens always finds the
++            # full drafter window regardless of boundary_tokens % alignment_tokens.
++            first_read = max(hit_tokens + 1 - num_retained_tokens, 0)
+             for j in range(
+                 max(start_block, first_read // block_size),
+                 min(end_block, hit_tokens // block_size),
+--- a/vllm/v1/kv_offload/cpu/shared_offload_region.py
++++ b/vllm/v1/kv_offload/cpu/shared_offload_region.py
+@@ -195,11 +195,13 @@
+         populate: bool = True,
+         mmap_path: str | None = None,
+         registrar: HostRegistrar | None = None,
++        dynamic_anonymous: bool = False,
+     ) -> None:
+         assert not private or (
+             unlink_owner and barrier is None and populate_shard is None
+         )
+         assert not (private and join_only)
++        assert not dynamic_anonymous or private
+         self.page_size = mmap.PAGESIZE
+         assert kv_bytes_per_chunk % self.page_size == 0
+         # The runtime that registered pinned ranges is also the one that
+@@ -238,11 +240,37 @@
+         self._canonical_offset = 0
+         self.is_pinned = False
+         self.pinned_addresses: list[int] = []
++        self.is_dynamic = bool(dynamic_anonymous)
++        self.dynamic_controller = None
+         if rank is not None:
+             # byte offset to this worker's first slot within each chunk row
+             self._worker_offset = rank * cpu_page_size
+             # exclusive upper bound for this worker's area within each row
+             self._worker_area_end = (rank + 1) * cpu_page_size
++        if dynamic_anonymous:
++            self._created_for_peers = False
++            try:
++                self.mmap_obj = mmap.mmap(
++                    -1,
++                    self.total_size_bytes,
++                    flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
++                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
++                )
++                exclude_from_core_dump(self.mmap_obj)
++                self._mmap_view = memoryview(self.mmap_obj)
++                self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
++                self._views = []
++                self._canonical_offset = 0
++                self.is_pinned = False
++                self.pinned_addresses = []
++                logger.info(
++                    "Reserved anonymous dynamic RAM region (%.2f GiB virtual, 0 B physical RSS)",
++                    self.total_size_bytes / (1 << 30),
++                )
++            except Exception:
++                self._cleanup_local_resources()
++                raise
++            return
+         created_path = False
+         barriers_remaining = 2 if populate_shard is not None else 1
+         try:
+@@ -602,7 +630,15 @@
+         return memoryview(np_arr)
+ 
+     def _cleanup_local_resources(self) -> None:
+-        if self.is_pinned and self._base is not None:
++        if self.dynamic_controller is not None:
++            try:
++                self.dynamic_controller.cleanup_all_pinned()
++            except Exception:
++                logger.warning("Failed to clean up dynamic RAM controller", exc_info=True)
++            self.dynamic_controller = None
++            self.is_pinned = False
++            self.pinned_addresses.clear()
++        elif self.is_pinned and self._base is not None:
+             base_ptr = self._base.data_ptr()
+             addresses = self.pinned_addresses or [base_ptr]
+             for address in reversed(addresses):
+--- a/vllm/v1/kv_offload/cpu/spec.py
++++ b/vllm/v1/kv_offload/cpu/spec.py
+@@ -22,6 +22,13 @@
+ )
+ from vllm.v1.kv_offload.config import OffloadingConfig
+ from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
++from vllm.v1.kv_offload.cpu.dynamic_ram import (
++    DYNAMIC_MEM_AVAILABLE_BYTES_METRIC,
++    DYNAMIC_PINNED_BYTES_METRIC,
++    DYNAMIC_TARGET_BYTES_METRIC,
++    DynamicSlabController,
++    is_dynamic_ram_enabled,
++)
+ from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+ from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+@@ -191,6 +198,25 @@
+                     ),
+                 )
+             )
++        if is_dynamic_ram_enabled():
++            definitions[DYNAMIC_PINNED_BYTES_METRIC] = OffloadingGaugeMetadata(
++                documentation=(
++                    "Physical RAM bytes currently CUDA-pinned by the dynamic "
++                    "elastic CPU KV offload buffer."
++                ),
++            )
++            definitions[DYNAMIC_TARGET_BYTES_METRIC] = OffloadingGaugeMetadata(
++                documentation=(
++                    "Current target RAM ceiling in bytes set by the dynamic "
++                    "OS memory-pressure governor."
++                ),
++            )
++            definitions[DYNAMIC_MEM_AVAILABLE_BYTES_METRIC] = OffloadingGaugeMetadata(
++                documentation=(
++                    "Latest Linux /proc/meminfo MemAvailable bytes observed by "
++                    "the dynamic CPU KV offload governor."
++                ),
++            )
+         return definitions
+ 
+     def __init__(self, config: OffloadingConfig):
+@@ -313,7 +339,9 @@
+     ) -> OffloadingManager:
+         if not self._manager:
+             self._manager = CPUOffloadingManager(
+-                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
++                num_chunks=self.num_chunks,
++                engine_id=self.config.engine_id,
++                **self._cpu_manager_kwargs(),
+             )
+         return self._manager
+ 
+@@ -360,21 +388,23 @@
+             engine_id = self.config.engine_id
+             row_bytes = self.kv_bytes_per_chunk
+             prefault_shard = self._replicated_prefault_shard
++            dynamic_ram = is_dynamic_ram_enabled() and not self.replicated_layout
+             if not self.replicated_layout:
+                 engine_id += f"_{self.worker_rank}"
+                 row_bytes = round_up(
+                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
+                 )
+-                # Every rank checks its node's aggregate before any pre-faults.
+-                try:
+-                    check_shm_free_space(
+-                        self.num_chunks
+-                        * row_bytes
+-                        * self.config.parallel.local_world_size,
+-                        allocation_name="CPU KV offload regions in /dev/shm",
+-                    )
+-                finally:
+-                    self._shared_region_barrier()
++                if not dynamic_ram:
++                    # Every rank checks its node's aggregate before any pre-faults.
++                    try:
++                        check_shm_free_space(
++                            self.num_chunks
++                            * row_bytes
++                            * self.config.parallel.local_world_size,
++                            allocation_name="CPU KV offload regions in /dev/shm",
++                        )
++                    finally:
++                        self._shared_region_barrier()
+ 
+             mmap_region = SharedOffloadRegion(
+                 engine_id=engine_id,
+@@ -386,10 +416,17 @@
+                 num_segments=REGION_SEGMENTS,
+                 private=not self.replicated_layout,
+                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
+-                populate_shard=None if self.async_init else prefault_shard,
+-                populate=not self.async_init,
++                populate_shard=None if (self.async_init or dynamic_ram) else prefault_shard,
++                populate=not (self.async_init or dynamic_ram),
+                 registrar=runtime,
++                dynamic_anonymous=dynamic_ram,
+             )
++            if dynamic_ram:
++                mmap_region.dynamic_controller = DynamicSlabController(
++                    engine_id=self.config.engine_id,
++                    region=mmap_region,
++                    runtime=runtime,
++                )
+         endpoint = LocalCPUEndpoint(
+             kv_caches=kv_caches,
+             blocks_per_chunk=self.blocks_per_chunk,
+--- a/vllm/v1/kv_offload/cpu/endpoints/local.py
++++ b/vllm/v1/kv_offload/cpu/endpoints/local.py
+@@ -181,6 +181,12 @@
+                 self._ready.set()
+             if (
+                 mmap_region is not None
++                and getattr(mmap_region, "is_dynamic", False)
++            ):
++                # Dynamic slab pool pins each slab lazily right before DMA.
++                mmap_region.is_pinned = self._pin_memory
++            elif (
++                mmap_region is not None
+                 and self._pin_memory
+                 and not self._defer_host_setup
+             ):
+@@ -258,6 +264,13 @@
+             page_sizes=self._page_sizes,
+         )
+ 
++    def ensure_chunks_pinned(self, chunk_ids) -> None:
++        if (
++            self._mmap_region is not None
++            and self._mmap_region.dynamic_controller is not None
++        ):
++            self._mmap_region.dynamic_controller.ensure_chunks_pinned(chunk_ids)
++
+     def start(self) -> None:
+         if self._defer_host_setup and self._setup_thread is None:
+             self._setup_thread = threading.Thread(
+--- a/vllm/v1/kv_offload/cpu/worker.py
++++ b/vllm/v1/kv_offload/cpu/worker.py
+@@ -756,6 +756,9 @@
+     ) -> bool:
+         """Async device -> CPU."""
+         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
++        ensure_fn = getattr(self._endpoint, "ensure_chunks_pinned", None)
++        if ensure_fn is not None:
++            ensure_fn(dst_spec.block_ids)
+         return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+ 
+     def submit_load(
+@@ -767,6 +770,9 @@
+     ) -> bool:
+         """Async CPU -> device."""
+         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
++        ensure_fn = getattr(self._endpoint, "ensure_chunks_pinned", None)
++        if ensure_fn is not None:
++            ensure_fn(src_spec.block_ids)
+         handler = self._expedited_load_handler if expedited else self._load_handler
+         return handler.transfer_async(job_id, device_ptrs, src_spec)
+ 
+--- a/vllm/v1/kv_offload/cpu/manager.py
++++ b/vllm/v1/kv_offload/cpu/manager.py
+@@ -1,10 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import math
++import threading
+ from collections import OrderedDict
+ from collections.abc import Collection, Iterable, Mapping, Sequence
++from contextlib import AbstractContextManager, nullcontext
+ from dataclasses import dataclass, field, replace
+ from time import monotonic
++from typing import Any
+ 
+ from typing_extensions import override
+ 
+@@ -34,6 +37,14 @@
+     CPUOffloadingInfo,
+     CPUOffloadingMetrics,
+ )
++from vllm.v1.kv_offload.cpu.dynamic_ram import (
++    DYNAMIC_MEM_AVAILABLE_BYTES_METRIC,
++    DYNAMIC_PINNED_BYTES_METRIC,
++    DYNAMIC_TARGET_BYTES_METRIC,
++    DynamicSlabController,
++    get_dynamic_controller,
++    is_dynamic_ram_enabled,
++)
+ from vllm.v1.kv_offload.cpu.hints import (
+     INVALIDATE_ACTION_TYPE,
+     RETAIN_ACTION_TYPE,
+@@ -99,6 +110,7 @@
+         store_threshold: int = 1,
+         max_tracker_size: int = 64_000,
+         info: CPUOffloadingInfo | None = None,
++        engine_id: str | None = None,
+     ):
+         self.medium: Medium = Medium.CPU
+         self._num_chunks: int = num_chunks
+@@ -140,12 +152,29 @@
+             OrderedDict() if store_threshold >= 2 else None
+         )
+ 
++        self._dynamic_pool: DynamicSlabController | None = None
++        self._lock: AbstractContextManager[Any] = nullcontext()
++        if is_dynamic_ram_enabled():
++            controller = get_dynamic_controller(engine_id)
++            if controller is not None:
++                self._lock = threading.Lock()
++                self._dynamic_pool = controller.attach_manager(self)
++
++    @property
++    @override
++    def lock(self) -> AbstractContextManager[Any]:
++        return self._lock
++
+     # --- chunk pool ---
+ 
+     def _get_num_free_chunks(self) -> int:
++        if self._dynamic_pool is not None:
++            return self._dynamic_pool.get_num_free_chunks()
+         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
+ 
+     def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
++        if self._dynamic_pool is not None:
++            return self._dynamic_pool.allocate_chunks(keys)
+         num_fresh = min(len(keys), self._num_chunks - self._num_allocated_chunks)
+         num_reused = len(keys) - num_fresh
+         assert len(self._free_list) >= num_reused
+@@ -163,8 +192,60 @@
+ 
+     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+         self._retention.on_chunk_evicted(key)
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_chunk_freed(key, chunk)
++            return
+         self._free_list.append(chunk.chunk_id)
+ 
++    def _evict_slab_locked(
++        self,
++        slab_idx: int,
++        slab_keys: dict[int, OffloadKey],
++        *,
++        drain_only: bool = False,
++        protected_keys: set[OffloadKey] | None = None,
++    ) -> int:
++        """Evict idle chunks belonging to one slab under manager.lock.
++
++        When drain_only=True, chunks with active in-flight transfers are marked
++        invalidated so they are dropped on transfer completion instead of
++        returning to evictable state.
++        """
++        del slab_idx
++        removed_keys: list[OffloadKey] = []
++        evicted_count = 0
++        now = monotonic()
++        for cid, key in list(slab_keys.items()):
++            if protected_keys and key in protected_keys:
++                continue
++            chunk = self._policy.get(key)
++            if chunk is None:
++                slab_keys.pop(cid, None)
++                continue
++            if chunk.ref_cnt == 0:
++                if not chunk.invalidated:
++                    self._num_evictable_cache_chunks -= 1
++                    assert self._num_evictable_cache_chunks >= 0
++                if chunk.is_ready:
++                    self._chunk_stats.observe_histogram(
++                        CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
++                        now - chunk.ready_time,
++                        labelvalues=("eviction",),
++                    )
++                self._chunk_stats.increase_counter(
++                    CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
++                    labelvalues=("true" if chunk.ever_used else "false",),
++                )
++                self._policy.remove(key)
++                self._retention.on_chunk_evicted(key)
++                slab_keys.pop(cid, None)
++                removed_keys.append(key)
++                evicted_count += 1
++            elif drain_only:
++                chunk.invalidated = True
++        self._add_removed_event(removed_keys)
++        return evicted_count
++
+     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+         if chunk.is_ready:
+             self._chunk_stats.observe_histogram(
+@@ -373,6 +454,8 @@
+             self.lookup(key, req_context) is LookupResult.MISS for key in keys
+         ):
+             return None
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_commit_hits(req_context.req_id, list(keys))
+         return dict.fromkeys(keys, CacheHitSource.HOST)
+ 
+     @override
+@@ -406,7 +489,11 @@
+                 self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
+                 assert self._num_evictable_cache_chunks >= 0
+             chunk.ref_cnt += 1
++            if self._dynamic_pool is not None:
++                self._dynamic_pool.on_load_started(chunk)
+             chunks.append(chunk)
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_prepare_load_done(req_context.req_id)
+         if record_access:
+             self._record_request_cache_access(
+                 keys, positions, req_context, reused_keys=keys
+@@ -422,6 +509,8 @@
+             assert chunk is not None, f"Chunk {key!r} not found"
+             assert chunk.ref_cnt > 0, f"Chunk {key!r} ref_cnt is already 0"
+             chunk.ref_cnt -= 1
++            if self._dynamic_pool is not None:
++                self._dynamic_pool.on_load_finished(chunk)
+             if chunk.ref_cnt > 0:
+                 continue
+             if chunk.invalidated:
+@@ -617,6 +706,8 @@
+         for key, chunk in zip(keys_to_store, chunks):
+             self._retention.on_key_inserted(key, chunk)
+             self._policy.insert(key, chunk, positions.get(key), req_context)
++            if self._dynamic_pool is not None:
++                self._dynamic_pool.on_chunk_inserted(key, chunk)
+         self._num_write_pending_chunks += len(keys_to_store)
+         state.inserted_keys.update(keys_to_store)
+         # Promotions are not recorded, so a request-scoped invalidate keeps them.
+@@ -666,6 +757,8 @@
+             if chunk is None or chunk.is_ready:
+                 continue
+             self._num_write_pending_chunks -= 1
++            if self._dynamic_pool is not None:
++                self._dynamic_pool.on_store_finished(chunk)
+             # An invalidated store is dropped like a failed one.
+             if success and not chunk.invalidated:
+                 chunk.ref_cnt = 0
+@@ -718,6 +811,8 @@
+         # After policy finalization and all of the request's prepare_store calls.
+         outcomes = self._retention.on_request_finished(req_context, keys)
+         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_request_finished(req_context.req_id)
+         if stored_chunks:
+             # An expired lease keeps no key, even before on_schedule_end sweeps it.
+             self._retention.sweep_expired()
+@@ -755,9 +850,21 @@
+     @override
+     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+         self._retention.sweep_expired()
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_schedule_end(set(context.live_plan_req_ids))
+         return False
+ 
+     @override
++    def on_reset_flushed(self) -> None:
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_reset_flushed()
++
++    @override
++    def shutdown(self) -> None:
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.stop_governor()
++
++    @override
+     def reset_cache(self) -> None:
+         """Clear all cached chunks. Keep `counts`: it is admission history
+         keyed by content, which a reset does not invalidate."""
+@@ -781,11 +888,14 @@
+         self._num_write_pending_chunks = 0
+ 
+         # Quarantined chunks stay allocated: a failed write may still touch them.
+-        self._free_list = [
+-            chunk_id
+-            for chunk_id in reversed(range(self._num_allocated_chunks))
+-            if chunk_id not in self._quarantined_chunk_ids
+-        ]
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.on_reset_cache(self._quarantined_chunk_ids)
++        else:
++            self._free_list = [
++                chunk_id
++                for chunk_id in reversed(range(self._num_allocated_chunks))
++                if chunk_id not in self._quarantined_chunk_ids
++            ]
+ 
+     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
+         """Fail pending writes without returning their chunks to the pool.
+@@ -802,6 +912,8 @@
+             self._retention.on_chunk_evicted(key)
+             self._num_write_pending_chunks -= 1
+             self._quarantined_chunk_ids.add(chunk.chunk_id)
++            if self._dynamic_pool is not None:
++                self._dynamic_pool.on_chunk_quarantined(chunk)
+             held.append(key)
+         if held and self.events is not None:
+             self.events.append(
+@@ -853,11 +965,26 @@
+     def get_stats(self) -> OffloadingConnectorStats | None:
+         stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
+ 
+-        resident = (
+-            self._num_allocated_chunks
+-            - len(self._free_list)
+-            - len(self._quarantined_chunk_ids)
+-        )
++        if self._dynamic_pool is not None:
++            resident = self._dynamic_pool.get_resident_chunk_count()
++            stats.set_gauge(
++                DYNAMIC_PINNED_BYTES_METRIC,
++                float(self._dynamic_pool.get_pinned_bytes()),
++            )
++            stats.set_gauge(
++                DYNAMIC_TARGET_BYTES_METRIC,
++                float(self._dynamic_pool.get_target_bytes()),
++            )
++            stats.set_gauge(
++                DYNAMIC_MEM_AVAILABLE_BYTES_METRIC,
++                float(self._dynamic_pool.get_mem_available_bytes()),
++            )
++        else:
++            resident = (
++                self._num_allocated_chunks
++                - len(self._free_list)
++                - len(self._quarantined_chunk_ids)
++            )
+         # Compute cache usage.
+         num_used = resident - self._num_evictable_cache_chunks
+         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
+--- /dev/null
++++ b/vllm/v1/kv_offload/cpu/dynamic_ram.py
+@@ -0,0 +1,886 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Dynamic elastic RAM-only slab pool and OS memory-pressure governor for
++vLLM native CPU KV cache offloading.
++
++Key properties:
++- RAM-only (no disk/NVMe tier, no /dev/shm 32 GiB tmpfs cap): uses a private
++  MAP_PRIVATE | MAP_ANONYMOUS virtual reservation costing 0 B physical RSS
++  at startup.
++- Lazy on-demand slab pinning: virtual address space is partitioned into
++  row-aligned, page-aligned slabs (default 256 MiB). Each slab is pre-faulted
++  (MADV_POPULATE_WRITE) and CUDA host-registered (cudaHostRegister) only when
++  first used (with optional 1-slab background pre-pinning ahead of demand).
++- Real-time OS memory pressure governor: monitors Linux /proc/meminfo
++  MemAvailable (default every 0.5 s). When OS free headroom drops below
++  MUSE_KV_RAM_RESERVE_GB (default 12 GiB), cold idle slabs are evicted under
++  manager.lock, unregistered via cudaHostUnregister, and immediately returned
++  to the Linux kernel via madvise(MADV_DONTNEED), even while vLLM is idle.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import errno
++import json
++import os
++import threading
++import time
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.utils.math_utils import cdiv
++from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
++
++if TYPE_CHECKING:
++    from vllm.v1.kv_offload.base import OffloadKey
++    from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
++    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
++    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
++
++logger = init_logger(__name__)
++
++# Prometheus metric names for dynamic RAM telemetry
++DYNAMIC_PINNED_BYTES_METRIC = "vllm:kv_offload_cpu_dynamic_pinned_bytes"
++DYNAMIC_TARGET_BYTES_METRIC = "vllm:kv_offload_cpu_dynamic_target_bytes"
++DYNAMIC_MEM_AVAILABLE_BYTES_METRIC = "vllm:kv_offload_cpu_dynamic_mem_available_bytes"
++
++# Linux madvise constants
++_MADV_DONTNEED = 4
++_MADV_POPULATE_WRITE = 23
++
++# Per-slab lifecycle states (protected by manager.lock)
++SLAB_UNPINNED = 0
++SLAB_ACTIVE = 1
++SLAB_DRAINING = 2
++SLAB_RELEASING = 3
++
++# Process-local registry pairing worker SharedOffloadRegion with scheduler
++# CPUOffloadingManager inside the same EngineCore process (TP=1).
++_CONTROLLERS_LOCK = threading.Lock()
++_CONTROLLERS: dict[str, "DynamicSlabController"] = {}
++
++
++def is_dynamic_ram_enabled() -> bool:
++    val = os.environ.get("MUSE_KV_OFFLOAD_DYNAMIC", "0").strip().lower()
++    return val in ("1", "true", "yes", "on")
++
++
++def _env_float(name: str, default: float) -> float:
++    raw = os.environ.get(name, "").strip()
++    if not raw:
++        return default
++    try:
++        return float(raw)
++    except ValueError:
++        logger.warning("Invalid float for %s=%r; using default %s", name, raw, default)
++        return default
++
++
++def _env_int(name: str, default: int) -> int:
++    raw = os.environ.get(name, "").strip()
++    if not raw:
++        return default
++    try:
++        return int(raw)
++    except ValueError:
++        logger.warning("Invalid int for %s=%r; using default %s", name, raw, default)
++        return default
++
++
++def read_mem_available_bytes() -> int:
++    """Fast non-blocking read of Linux MemAvailable from /proc/meminfo."""
++    try:
++        with open("/proc/meminfo", "r", encoding="ascii") as f:
++            for line in f:
++                if line.startswith("MemAvailable:"):
++                    return int(line.split()[1]) * 1024
++    except OSError:
++        pass
++    return 0
++
++
++def _libc_madvise():
++    fn = ctypes.CDLL(None, use_errno=True).madvise
++    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
++    fn.restype = ctypes.c_int
++    return fn
++
++
++_MADVISE = _libc_madvise()
++
++
++@dataclass(frozen=True)
++class DynamicRamConfig:
++    reserve_bytes: int
++    min_bytes: int
++    max_bytes: int
++    slab_target_bytes: int
++    hysteresis_bytes: int
++    poll_sec: float
++    prepin_ahead: int
++    status_file: str
++
++    @classmethod
++    def from_env(cls, region_total_bytes: int) -> "DynamicRamConfig":
++        gib = 1 << 30
++        mib = 1 << 20
++        reserve_gb = max(1.0, _env_float("MUSE_KV_RAM_RESERVE_GB", 12.0))
++        min_gb = max(0.0, _env_float("MUSE_KV_RAM_MIN_GB", 0.0))
++        max_gb_env = _env_float("MUSE_KV_RAM_MAX_GB", 0.0)
++        max_bytes = (
++            min(region_total_bytes, int(max_gb_env * gib))
++            if max_gb_env > 0
++            else region_total_bytes
++        )
++        min_bytes = min(int(min_gb * gib), max_bytes)
++        slab_mb = max(32, _env_int("MUSE_KV_RAM_SLAB_MB", 256))
++        hyst_gb = max(0.25, _env_float("MUSE_KV_RAM_HYSTERESIS_GB", 1.5))
++        poll_sec = max(0.1, _env_float("MUSE_KV_RAM_POLL_SEC", 0.25))
++        prepin_ahead = max(0, _env_int("MUSE_KV_RAM_PREPIN_AHEAD", 1))
++        status_file = os.environ.get(
++            "MUSE_KV_RAM_STATUS_FILE", "/tmp/vllm_muse_dynamic_ram_status.json"
++        ).strip()
++        return cls(
++            reserve_bytes=int(reserve_gb * gib),
++            min_bytes=min_bytes,
++            max_bytes=max_bytes,
++            slab_target_bytes=slab_mb * mib,
++            hysteresis_bytes=int(hyst_gb * gib),
++            poll_sec=poll_sec,
++            prepin_ahead=prepin_ahead,
++            status_file=status_file,
++        )
++
++
++def register_dynamic_controller(
++    engine_id: str, controller: "DynamicSlabController"
++) -> None:
++    with _CONTROLLERS_LOCK:
++        _CONTROLLERS[engine_id] = controller
++
++
++def get_dynamic_controller(engine_id: str | None) -> "DynamicSlabController | None":
++    if not engine_id:
++        return None
++    with _CONTROLLERS_LOCK:
++        return _CONTROLLERS.get(engine_id)
++
++
++def unregister_dynamic_controller(engine_id: str) -> None:
++    with _CONTROLLERS_LOCK:
++        _CONTROLLERS.pop(engine_id, None)
++
++
++class DynamicSlabController:
++    """Coordinates elastic slab pinning/unpinning and OS memory governance."""
++
++    def __init__(
++        self,
++        engine_id: str,
++        region: "SharedOffloadRegion",
++        runtime: "DeviceRuntime",
++    ) -> None:
++        self.engine_id = engine_id
++        self.region = region
++        self.runtime = runtime
++        self.config = DynamicRamConfig.from_env(region.total_size_bytes)
++        self._device = (
++            torch.accelerator.current_device_index()
++            if torch.cuda.is_available()
++            else 0
++        )
++
++        self.num_chunks = region.num_chunks
++        self.row_stride = region._row_stride
++        self.chunks_per_slab = max(
++            1, self.config.slab_target_bytes // self.row_stride
++        )
++        self.num_slabs = cdiv(self.num_chunks, self.chunks_per_slab)
++
++        # Exact chunk range and byte range per slab (every slab is row- and
++        # page-aligned, so no chunk or DMA descriptor ever straddles two slabs).
++        self._slab_chunk_start: list[int] = []
++        self._slab_chunk_end: list[int] = []
++        self._slab_byte_offset: list[int] = []
++        self._slab_byte_len: list[int] = []
++        for s in range(self.num_slabs):
++            c0 = s * self.chunks_per_slab
++            c1 = min(c0 + self.chunks_per_slab, self.num_chunks)
++            self._slab_chunk_start.append(c0)
++            self._slab_chunk_end.append(c1)
++            self._slab_byte_offset.append(c0 * self.row_stride)
++            self._slab_byte_len.append((c1 - c0) * self.row_stride)
++
++        self.slab_bytes = self._slab_byte_len[0] if self._slab_byte_len else 0
++        self.max_slabs_cap = min(
++            self.num_slabs,
++            max(1, self.config.max_bytes // max(1, self.slab_bytes))
++            if self.config.max_bytes > 0
++            else 0,
++        )
++        self.min_slabs_floor = min(
++            self.max_slabs_cap,
++            self.config.min_bytes // max(1, self.slab_bytes)
++            if self.config.min_bytes > 0
++            else 0,
++        )
++
++        # Physical OS/CUDA pin state per slab (protected by per-slab lock).
++        self._slab_pinned: list[bool] = [False] * self.num_slabs
++        self._slab_locks: list[threading.Lock] = [
++            threading.Lock() for _ in range(self.num_slabs)
++        ]
++
++        # Logical manager state per slab (protected by manager.lock).
++        self._slab_state: list[int] = [SLAB_UNPINNED] * self.num_slabs
++        self._slab_free: list[list[int]] = [[] for _ in range(self.num_slabs)]
++        self._slab_keys: list[dict[int, "OffloadKey"]] = [
++            {} for _ in range(self.num_slabs)
++        ]
++        self._slab_inflight: list[int] = [0] * self.num_slabs
++        self._slab_quarantined: list[bool] = [False] * self.num_slabs
++        # Deferred async load protection: req_id -> set of committed keys.
++        self._committed_by_req: dict[str, set["OffloadKey"]] = {}
++
++        self._manager: CPUOffloadingManager | None = None
++        self._reset_in_progress: bool = False
++        self._stop_event = threading.Event()
++        self._gov_thread: threading.Thread | None = None
++
++        # Governor telemetry & budget
++        self._target_max_slabs: int = self._compute_initial_target_slabs()
++        self._last_mem_avail: int = read_mem_available_bytes()
++        self._last_mem_check: float = time.monotonic()
++        self._last_logged_pinned: int = -1
++        self._last_status_write: float = 0.0
++        self._grow_events: int = 0
++        self._shrink_events: int = 0
++        self._evicted_by_pressure_chunks: int = 0
++
++        register_dynamic_controller(engine_id, self)
++        logger.info(
++            "[DynamicRAM-KV] Initialized elastic RAM-only KV pool: "
++            "ceiling=%.2f GiB (%d slabs x %.1f MiB, %d chunks/slab, %d total chunks), "
++            "reserve=%.1f GiB, min=%.1f GiB, hysteresis=%.1f GiB, poll=%.2fs, "
++            "prepin_ahead=%d (initial physical RSS: 0.00 GiB)",
++            region.total_size_bytes / (1 << 30),
++            self.num_slabs,
++            self.slab_bytes / (1 << 20),
++            self.chunks_per_slab,
++            self.num_chunks,
++            self.config.reserve_bytes / (1 << 30),
++            self.config.min_bytes / (1 << 30),
++            self.config.hysteresis_bytes / (1 << 30),
++            self.config.poll_sec,
++            self.config.prepin_ahead,
++        )
++
++    def _compute_initial_target_slabs(self) -> int:
++        mem_avail = read_mem_available_bytes()
++        headroom = mem_avail - self.config.reserve_bytes
++        if headroom <= 0:
++            return self.min_slabs_floor
++        allowed = headroom // max(1, self.slab_bytes)
++        return max(self.min_slabs_floor, min(self.max_slabs_cap, int(allowed)))
++
++    # ------------------------------------------------------------------
++    # Physical OS / CUDA slab pinning & release (worker / governor side)
++    # ------------------------------------------------------------------
++
++    def get_pinned_bytes(self) -> int:
++        return sum(
++            self._slab_byte_len[s]
++            for s in range(self.num_slabs)
++            if self._slab_pinned[s]
++        )
++
++    def get_pinned_slab_count(self) -> int:
++        return sum(1 for p in self._slab_pinned if p)
++
++    def get_target_bytes(self) -> int:
++        return min(self.region.total_size_bytes, self._target_max_slabs * self.slab_bytes)
++
++    def get_mem_available_bytes(self) -> int:
++        return self._last_mem_avail
++
++    def ensure_slab_pinned(self, slab_idx: int) -> bool:
++        """Ensure slab_idx is faulted and CUDA host-registered before DMA."""
++        if self._slab_pinned[slab_idx]:
++            return True
++        with self._slab_locks[slab_idx]:
++            if self._slab_pinned[slab_idx]:
++                return True
++            base = self.region._base
++            if base is None:
++                return False
++            addr = base.data_ptr() + self._slab_byte_offset[slab_idx]
++            length = self._slab_byte_len[slab_idx]
++            rc = _MADVISE(addr, length, _MADV_POPULATE_WRITE)
++            if rc != 0:
++                err = ctypes.get_errno()
++                if err == errno.EINVAL:
++                    # Fallback for older kernels without MADV_POPULATE_WRITE
++                    assert self.region.mmap_obj is not None
++                    off = self._slab_byte_offset[slab_idx]
++                    arr = np.frombuffer(self.region.mmap_obj, dtype=np.uint8)
++                    arr[off : off + length : self.region.page_size] |= 0
++                else:
++                    logger.warning(
++                        "[DynamicRAM-KV] MADV_POPULATE_WRITE failed on slab %d: %s",
++                        slab_idx,
++                        os.strerror(err),
++                    )
++                    return False
++            if not self.region.registrar.register_host(addr, length):
++                logger.warning(
++                    "[DynamicRAM-KV] cudaHostRegister failed on slab %d (%.1f MiB)",
++                    slab_idx,
++                    length / (1 << 20),
++                )
++                return False
++            self._slab_pinned[slab_idx] = True
++            self._grow_events += 1
++            return True
++
++    def ensure_chunks_pinned(self, chunk_ids: np.ndarray) -> None:
++        """Fast-path check before GPU<->CPU DMA: pins any newly touched slab."""
++        if chunk_ids.size == 0:
++            return
++        cps = self.chunks_per_slab
++        pinned = self._slab_pinned
++        # Fast scan: avoid numpy unique overhead when slabs are already pinned.
++        slabs_to_pin: set[int] | None = None
++        for cid in chunk_ids.tolist():
++            s = cid // cps
++            if not pinned[s]:
++                if slabs_to_pin is None:
++                    slabs_to_pin = set()
++                slabs_to_pin.add(s)
++        if slabs_to_pin is not None:
++            for s in sorted(slabs_to_pin):
++                self.ensure_slab_pinned(s)
++
++    def release_slab_memory(self, slab_idx: int) -> bool:
++        """Unregister from CUDA and immediately return physical pages to Linux."""
++        with self._slab_locks[slab_idx]:
++            base = self.region._base
++            if base is None:
++                self._slab_pinned[slab_idx] = False
++                return False
++            addr = base.data_ptr() + self._slab_byte_offset[slab_idx]
++            length = self._slab_byte_len[slab_idx]
++            was_pinned = self._slab_pinned[slab_idx]
++            if was_pinned:
++                self.region.registrar.unregister_host(addr)
++                self._slab_pinned[slab_idx] = False
++            rc = _MADVISE(addr, length, _MADV_DONTNEED)
++            if rc != 0:
++                err = ctypes.get_errno()
++                logger.warning(
++                    "[DynamicRAM-KV] MADV_DONTNEED failed on slab %d: %s",
++                    slab_idx,
++                    os.strerror(err),
++                )
++            if was_pinned:
++                self._shrink_events += 1
++            return was_pinned
++
++    def stop_governor(self) -> None:
++        self._stop_event.set()
++        if self._gov_thread is not None and self._gov_thread.is_alive():
++            self._gov_thread.join(timeout=5.0)
++        self._gov_thread = None
++
++    def cleanup_all_pinned(self) -> None:
++        """Stop governor and unregister all pinned slabs on shutdown."""
++        self.stop_governor()
++        base = self.region._base
++        if base is not None:
++            base_ptr = base.data_ptr()
++            for s in reversed(range(self.num_slabs)):
++                with self._slab_locks[s]:
++                    if self._slab_pinned[s]:
++                        addr = base_ptr + self._slab_byte_offset[s]
++                        self.region.registrar.unregister_host(addr)
++                        _MADVISE(addr, self._slab_byte_len[s], _MADV_DONTNEED)
++                        self._slab_pinned[s] = False
++        unregister_dynamic_controller(self.engine_id)
++
++    # ------------------------------------------------------------------
++    # Manager-side slab-packed allocation & lifecycle hooks
++    # (All methods below run under manager.lock!)
++    # ------------------------------------------------------------------
++
++    def attach_manager(self, manager: "CPUOffloadingManager") -> "DynamicSlabController":
++        self._manager = manager
++        if self._gov_thread is None:
++            self._gov_thread = threading.Thread(
++                target=self._governor_loop,
++                name="vllm_dynamic_kv_ram_governor",
++                daemon=True,
++            )
++            self._gov_thread.start()
++        return self
++
++    def _active_slab_count(self) -> int:
++        return sum(1 for st in self._slab_state if st == SLAB_ACTIVE)
++
++    def _activate_slab_locked(self, s: int) -> None:
++        assert self._slab_state[s] == SLAB_UNPINNED
++        self._slab_state[s] = SLAB_ACTIVE
++        c0 = self._slab_chunk_start[s]
++        c1 = self._slab_chunk_end[s]
++        # Reverse so pop() allocates sequentially c0, c0+1, ...
++        self._slab_free[s] = list(range(c1 - 1, c0 - 1, -1))
++
++    def get_num_free_chunks(self) -> int:
++        """Allocatable chunks: free slots in ACTIVE slabs + growable UNPINNED
++        slabs up to current dynamic target_max_slabs."""
++        now = time.monotonic()
++        if (now - self._last_mem_check) >= 0.25:
++            self._last_mem_check = now
++            self._last_mem_avail = read_mem_available_bytes()
++            self._update_target_slabs(self._last_mem_avail)
++        free_in_active = 0
++        num_active = 0
++        for s in range(self.num_slabs):
++            if self._slab_state[s] == SLAB_ACTIVE:
++                num_active += 1
++                free_in_active += len(self._slab_free[s])
++
++        grow_slabs = max(0, self._target_max_slabs - num_active)
++        if grow_slabs == 0:
++            return free_in_active
++
++        grow_chunks = 0
++        remaining = grow_slabs
++        for s in range(self.num_slabs):
++            if self._slab_state[s] == SLAB_UNPINNED and not self._slab_quarantined[s]:
++                grow_chunks += self._slab_chunk_end[s] - self._slab_chunk_start[s]
++                remaining -= 1
++                if remaining == 0:
++                    break
++        return free_in_active + grow_chunks
++
++    def get_resident_chunk_count(self) -> int:
++        return sum(len(d) for d in self._slab_keys)
++
++    def allocate_chunks(self, keys: list["OffloadKey"]) -> list[ChunkStatus]:
++        """Pack allocations into lowest-index ACTIVE slabs first, then
++        activate lowest-index UNPINNED slabs only when needed."""
++        need = len(keys)
++        chunks: list[ChunkStatus] = []
++
++        # Pass 1: reuse/fill lowest-index ACTIVE slabs first.
++        for s in range(self.num_slabs):
++            if need == 0:
++                break
++            if self._slab_state[s] != SLAB_ACTIVE:
++                continue
++            fl = self._slab_free[s]
++            while fl and need > 0:
++                chunks.append(ChunkStatus(fl.pop()))
++                need -= 1
++
++        # Pass 2: activate lowest-index UNPINNED slabs on demand.
++        if need > 0:
++            for s in range(self.num_slabs):
++                if need == 0:
++                    break
++                if (
++                    self._slab_state[s] == SLAB_UNPINNED
++                    and not self._slab_quarantined[s]
++                ):
++                    self._activate_slab_locked(s)
++                    fl = self._slab_free[s]
++                    while fl and need > 0:
++                        chunks.append(ChunkStatus(fl.pop()))
++                        need -= 1
++
++        assert need == 0, (
++            f"DynamicSlabController under-allocated by {need} chunks "
++            f"(requested={len(keys)}, target_slabs={self._target_max_slabs})"
++        )
++        return chunks
++
++    def on_chunk_inserted(self, key: "OffloadKey", chunk: ChunkStatus) -> None:
++        s = chunk.chunk_id // self.chunks_per_slab
++        self._slab_keys[s][chunk.chunk_id] = key
++        # Freshly inserted chunks start write-pending (ref_cnt == -1).
++        self._slab_inflight[s] += 1
++
++    def on_store_finished(self, chunk: ChunkStatus) -> None:
++        s = chunk.chunk_id // self.chunks_per_slab
++        self._slab_inflight[s] = max(0, self._slab_inflight[s] - 1)
++
++    def on_load_started(self, chunk: ChunkStatus) -> None:
++        s = chunk.chunk_id // self.chunks_per_slab
++        self._slab_inflight[s] += 1
++
++    def on_load_finished(self, chunk: ChunkStatus) -> None:
++        s = chunk.chunk_id // self.chunks_per_slab
++        self._slab_inflight[s] = max(0, self._slab_inflight[s] - 1)
++
++    def on_chunk_freed(self, key: "OffloadKey", chunk: ChunkStatus) -> None:
++        del key
++        cid = chunk.chunk_id
++        s = cid // self.chunks_per_slab
++        self._slab_keys[s].pop(cid, None)
++        if self._slab_state[s] == SLAB_ACTIVE:
++            self._slab_free[s].append(cid)
++
++    def on_chunk_quarantined(self, chunk: ChunkStatus) -> None:
++        cid = chunk.chunk_id
++        s = cid // self.chunks_per_slab
++        self._slab_keys[s].pop(cid, None)
++        self._slab_inflight[s] = max(0, self._slab_inflight[s] - 1)
++        self._slab_quarantined[s] = True
++
++    def on_commit_hits(self, req_id: str, keys: list["OffloadKey"]) -> None:
++        self._committed_by_req[req_id] = set(keys)
++
++    def on_prepare_load_done(self, req_id: str) -> None:
++        self._committed_by_req.pop(req_id, None)
++
++    def on_request_finished(self, req_id: str) -> None:
++        self._committed_by_req.pop(req_id, None)
++
++    def on_schedule_end(self, live_plan_req_ids: set[str]) -> None:
++        if not self._committed_by_req:
++            return
++        stale = [
++            rid for rid in self._committed_by_req if rid not in live_plan_req_ids
++        ]
++        for rid in stale:
++            self._committed_by_req.pop(rid, None)
++
++    def on_reset_cache(self, quarantined_ids: set[int]) -> None:
++        self._reset_in_progress = True
++        self._committed_by_req.clear()
++        for s in range(self.num_slabs):
++            self._slab_keys[s].clear()
++            self._slab_inflight[s] = 0
++            if self._slab_state[s] == SLAB_ACTIVE:
++                c0 = self._slab_chunk_start[s]
++                c1 = self._slab_chunk_end[s]
++                self._slab_free[s] = [
++                    cid
++                    for cid in range(c1 - 1, c0 - 1, -1)
++                    if cid not in quarantined_ids
++                ]
++            elif self._slab_state[s] == SLAB_DRAINING:
++                self._slab_free[s].clear()
++
++    def on_reset_flushed(self) -> None:
++        self._reset_in_progress = False
++
++    def _committed_key_set(self) -> set["OffloadKey"]:
++        if not self._committed_by_req:
++            return set()
++        out: set["OffloadKey"] = set()
++        for ks in self._committed_by_req.values():
++            out.update(ks)
++        return out
++
++    # ------------------------------------------------------------------
++    # Dynamic OS Memory Pressure Governor (background daemon thread)
++    # ------------------------------------------------------------------
++
++    def _update_target_slabs(self, mem_avail: int) -> int:
++        pinned_bytes = self.get_pinned_bytes()
++        cfg = self.config
++        if mem_avail < cfg.reserve_bytes:
++            # Pressure! Shrink immediately without hysteresis delay.
++            desired = max(cfg.min_bytes, pinned_bytes + (mem_avail - cfg.reserve_bytes))
++            desired = min(desired, cfg.max_bytes)
++            new_target = max(
++                self.min_slabs_floor,
++                min(self.max_slabs_cap, int(desired // max(1, self.slab_bytes))),
++            )
++            self._target_max_slabs = new_target
++        elif mem_avail >= cfg.reserve_bytes + cfg.hysteresis_bytes:
++            # Plenty of headroom: allow growing smoothly up to ceiling.
++            desired = min(cfg.max_bytes, pinned_bytes + (mem_avail - cfg.reserve_bytes))
++            desired = max(cfg.min_bytes, desired)
++            new_target = max(
++                self.min_slabs_floor,
++                min(self.max_slabs_cap, int(desired // max(1, self.slab_bytes))),
++            )
++            self._target_max_slabs = new_target
++        else:
++            # Inside hysteresis deadband [reserve, reserve + hysteresis]:
++            # freeze growth at currently active slabs, do not shrink yet.
++            active_now = self._active_slab_count()
++            self._target_max_slabs = min(
++                self._target_max_slabs, max(self.min_slabs_floor, active_now)
++            )
++        return self._target_max_slabs
++
++    def _write_status_file(
++        self,
++        mem_avail: int,
++        pinned_slabs: int,
++        active_slabs: int,
++        resident_chunks: int,
++        force: bool = False,
++    ) -> None:
++        path = self.config.status_file
++        if not path:
++            return
++        now = time.monotonic()
++        if not force and (now - self._last_status_write) < 2.0:
++            return
++        self._last_status_write = now
++        payload = {
++            "timestamp": time.time(),
++            "pid": os.getpid(),
++            "engine_id": self.engine_id,
++            "num_slabs": self.num_slabs,
++            "slab_bytes": self.slab_bytes,
++            "chunks_per_slab": self.chunks_per_slab,
++            "pinned_slabs": pinned_slabs,
++            "active_slabs": active_slabs,
++            "target_max_slabs": self._target_max_slabs,
++            "pinned_bytes": self.get_pinned_bytes(),
++            "target_bytes": self.get_target_bytes(),
++            "ceiling_bytes": self.region.total_size_bytes,
++            "reserve_bytes": self.config.reserve_bytes,
++            "mem_available_bytes": mem_avail,
++            "resident_chunks": resident_chunks,
++            "grow_events": self._grow_events,
++            "shrink_events": self._shrink_events,
++            "evicted_by_pressure_chunks": self._evicted_by_pressure_chunks,
++        }
++        tmp = f"{path}.tmp.{os.getpid()}"
++        try:
++            with open(tmp, "w", encoding="utf-8") as f:
++                json.dump(payload, f)
++            os.replace(tmp, path)
++        except OSError:
++            pass
++
++    def _governor_tick(self) -> None:
++        manager = self._manager
++        if manager is None:
++            return
++
++        mem_avail = read_mem_available_bytes()
++        self._last_mem_avail = mem_avail
++        slabs_to_release: list[int] = []
++        slab_to_prepin: int | None = None
++
++        with manager.lock:
++            target = self._update_target_slabs(mem_avail)
++            if not self._reset_in_progress:
++                committed = self._committed_key_set()
++
++                # 1. Finalize any DRAINING slabs that have finished draining.
++                for s in range(self.num_slabs):
++                    if (
++                        self._slab_state[s] == SLAB_DRAINING
++                        and not self._slab_keys[s]
++                        and self._slab_inflight[s] == 0
++                        and not self._slab_quarantined[s]
++                    ):
++                        self._slab_state[s] = SLAB_RELEASING
++                        slabs_to_release.append(s)
++
++                # 2. If over budget, reclaim highest-index ACTIVE slabs first.
++                active_indices = [
++                    s
++                    for s in range(self.num_slabs)
++                    if self._slab_state[s] == SLAB_ACTIVE
++                ]
++                excess = len(active_indices) - target
++                if excess > 0:
++                    # Prefer slabs with zero in-flight transfers & no committed loads.
++                    clean_candidates: list[int] = []
++                    busy_candidates: list[int] = []
++                    for s in reversed(active_indices):
++                        if self._slab_quarantined[s]:
++                            continue
++                        has_committed = bool(committed) and any(
++                            k in committed for k in self._slab_keys[s].values()
++                        )
++                        if self._slab_inflight[s] == 0 and not has_committed:
++                            clean_candidates.append(s)
++                        else:
++                            busy_candidates.append(s)
++
++                    for s in clean_candidates:
++                        if excess <= 0:
++                            break
++                        evicted_n = manager._evict_slab_locked(
++                            s, self._slab_keys[s], drain_only=False
++                        )
++                        self._evicted_by_pressure_chunks += evicted_n
++                        self._slab_keys[s].clear()
++                        self._slab_free[s].clear()
++                        self._slab_state[s] = SLAB_RELEASING
++                        slabs_to_release.append(s)
++                        excess -= 1
++
++                    # If still over budget and only busy slabs remain, mark
++                    # highest busy slabs DRAINING so their in-flight chunks
++                    # auto-drop on completion.
++                    for s in busy_candidates:
++                        if excess <= 0:
++                            break
++                        self._slab_state[s] = SLAB_DRAINING
++                        self._slab_free[s].clear()
++                        evicted_n = manager._evict_slab_locked(
++                            s,
++                            self._slab_keys[s],
++                            drain_only=True,
++                            protected_keys=committed,
++                        )
++                        self._evicted_by_pressure_chunks += evicted_n
++                        if (
++                            not self._slab_keys[s]
++                            and self._slab_inflight[s] == 0
++                        ):
++                            self._slab_state[s] = SLAB_RELEASING
++                            slabs_to_release.append(s)
++                        excess -= 1
++
++                # 3. Release idle empty ACTIVE slabs (e.g. after reset_cache or
++                # heavy invalidation) beyond min_slabs_floor + prepin_ahead.
++                if excess <= 0:
++                    empty_active = [
++                        s
++                        for s in reversed(range(self.num_slabs))
++                        if self._slab_state[s] == SLAB_ACTIVE
++                        and not self._slab_keys[s]
++                        and self._slab_inflight[s] == 0
++                        and not self._slab_quarantined[s]
++                    ]
++                    has_any_resident = any(bool(d) for d in self._slab_keys)
++                    keep_empty = (
++                        self.config.prepin_ahead if has_any_resident else 0
++                    )
++                    keep_empty = max(keep_empty, self.min_slabs_floor)
++                    if len(empty_active) > keep_empty:
++                        for s in empty_active[:-keep_empty] if keep_empty > 0 else empty_active:
++                            if self._active_slab_count() <= self.min_slabs_floor:
++                                break
++                            self._slab_free[s].clear()
++                            self._slab_state[s] = SLAB_RELEASING
++                            slabs_to_release.append(s)
++
++                # 4. Also release any pre-pinned UNPINNED slabs if under pressure.
++                if mem_avail < self.config.reserve_bytes:
++                    for s in reversed(range(self.num_slabs)):
++                        if (
++                            self._slab_state[s] == SLAB_UNPINNED
++                            and self._slab_pinned[s]
++                        ):
++                            self._slab_state[s] = SLAB_RELEASING
++                            slabs_to_release.append(s)
++
++                # 5. Proactive background pre-pin ahead (strictly bounded to
++                # `prepin_ahead` spare unpinned-but-pinned slabs) when active
++                # cache is filling and OS has plenty of headroom.
++                if (
++                    not slabs_to_release
++                    and self.config.prepin_ahead > 0
++                    and mem_avail
++                    >= self.config.reserve_bytes
++                    + self.config.hysteresis_bytes
++                    + self.slab_bytes
++                ):
++                    active_count = self._active_slab_count()
++                    already_prepinned = sum(
++                        1
++                        for s in range(self.num_slabs)
++                        if self._slab_state[s] == SLAB_UNPINNED
++                        and self._slab_pinned[s]
++                    )
++                    has_any_resident = any(bool(d) for d in self._slab_keys)
++                    if (
++                        has_any_resident
++                        and already_prepinned < self.config.prepin_ahead
++                        and (active_count + already_prepinned) < target
++                    ):
++                        free_in_active = sum(
++                            len(self._slab_free[s])
++                            for s in range(self.num_slabs)
++                            if self._slab_state[s] == SLAB_ACTIVE
++                        )
++                        if free_in_active < self.chunks_per_slab // 2:
++                            for s in range(self.num_slabs):
++                                if (
++                                    self._slab_state[s] == SLAB_UNPINNED
++                                    and not self._slab_pinned[s]
++                                    and not self._slab_quarantined[s]
++                                ):
++                                    slab_to_prepin = s
++                                    break
++
++            active_slabs_now = self._active_slab_count()
++            resident_chunks_now = self.get_resident_chunk_count()
++
++        # Perform CUDA host unregister + MADV_DONTNEED OUTSIDE manager.lock!
++        if slabs_to_release:
++            for s in slabs_to_release:
++                self.release_slab_memory(s)
++            with manager.lock:
++                for s in slabs_to_release:
++                    if self._slab_state[s] == SLAB_RELEASING:
++                        self._slab_state[s] = SLAB_UNPINNED
++                        self._slab_free[s].clear()
++                active_slabs_now = self._active_slab_count()
++                resident_chunks_now = self.get_resident_chunk_count()
++            mem_avail = read_mem_available_bytes()
++            self._last_mem_avail = mem_avail
++
++        # Optional background pre-pin of 1 next slab OUTSIDE manager.lock!
++        if slab_to_prepin is not None and not self._stop_event.is_set():
++            self.ensure_slab_pinned(slab_to_prepin)
++
++        pinned_slabs = self.get_pinned_slab_count()
++        changed = pinned_slabs != self._last_logged_pinned
++        if changed:
++            self._last_logged_pinned = pinned_slabs
++            logger.info(
++                "[DynamicRAM-KV] slabs_pinned=%d/%d (%.2f/%.2f GiB), "
++                "active_slabs=%d, target_slabs=%d, resident_chunks=%d, "
++                "MemAvail=%.2f GiB (reserve=%.1f GiB)",
++                pinned_slabs,
++                self.num_slabs,
++                self.get_pinned_bytes() / (1 << 30),
++                self.region.total_size_bytes / (1 << 30),
++                active_slabs_now,
++                self._target_max_slabs,
++                resident_chunks_now,
++                mem_avail / (1 << 30),
++                self.config.reserve_bytes / (1 << 30),
++            )
++        self._write_status_file(
++            mem_avail,
++            pinned_slabs,
++            active_slabs_now,
++            resident_chunks_now,
++            force=changed,
++        )
++
++    def _governor_loop(self) -> None:
++        try:
++            if torch.cuda.is_available():
++                torch.accelerator.set_device_index(self._device)
++                self.runtime.relax_stream_capture()
++        except Exception:
++            logger.warning(
++                "[DynamicRAM-KV] Failed to configure CUDA context on governor thread",
++                exc_info=True,
++            )
++
++        while not self._stop_event.wait(self.config.poll_sec):
++            try:
++                self._governor_tick()
++            except Exception:
++                logger.exception("[DynamicRAM-KV] Governor tick error")
